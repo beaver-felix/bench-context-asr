@@ -43,27 +43,43 @@ MODEL_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
 
 def ensure_model(cache_dir: Path) -> Path:
     model_dir = cache_dir / MODEL_NAME
-    if (model_dir / "tokens.txt").is_file() and (model_dir / "encoder.int8.onnx").is_file():
+    ok_marker = model_dir / ".extracted.ok"
+    if ok_marker.is_file() and (model_dir / "tokens.txt").is_file() and (model_dir / "encoder.int8.onnx").is_file():
         return model_dir
+
+    if model_dir.exists() and not ok_marker.is_file():
+        print(f"[zipformer] Removing incomplete model dir {model_dir} ...")
+        shutil.rmtree(model_dir, ignore_errors=True)
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     archive = cache_dir / f"{MODEL_NAME}.tar.bz2"
+    tmp_archive = cache_dir / f"{MODEL_NAME}.tar.bz2.part"
     if not archive.is_file():
         print(f"[zipformer] Downloading {MODEL_URL} ...")
-        urllib.request.urlretrieve(MODEL_URL, archive)
+        try:
+            urllib.request.urlretrieve(MODEL_URL, tmp_archive)
+            tmp_archive.replace(archive)
+        except BaseException:
+            tmp_archive.unlink(missing_ok=True)
+            raise
     print(f"[zipformer] Extracting {archive} ...")
-    if shutil.which("tar") is not None:
-        subprocess.run(["tar", "-xjf", str(archive), "-C", str(cache_dir)], check=True)
-    else:
-        with tarfile.open(archive, "r:bz2") as tf:
-            try:
-                tf.extractall(cache_dir, filter="data")
-            except TypeError:
-                tf.extractall(cache_dir)
-    if archive.is_file():
-        archive.unlink()
-    if not (model_dir / "tokens.txt").is_file():
+    try:
+        if shutil.which("tar") is not None:
+            subprocess.run(["tar", "-xjf", str(archive), "-C", str(cache_dir)], check=True)
+        else:
+            with tarfile.open(archive, "r:bz2") as tf:
+                try:
+                    tf.extractall(cache_dir, filter="data")
+                except TypeError:
+                    tf.extractall(cache_dir)
+    except BaseException:
+        shutil.rmtree(model_dir, ignore_errors=True)
+        raise
+    archive.unlink(missing_ok=True)
+    if not (model_dir / "tokens.txt").is_file() or not (model_dir / "encoder.int8.onnx").is_file():
+        shutil.rmtree(model_dir, ignore_errors=True)
         raise FileNotFoundError(f"Expected model files missing in {model_dir}")
+    ok_marker.write_text("ok\n", encoding="utf-8")
     return model_dir
 
 

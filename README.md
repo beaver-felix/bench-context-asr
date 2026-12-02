@@ -54,13 +54,23 @@ bash scripts/setup_envs.sh
     --continue-on-error
 ```
 
-### Local Smoke Test
+### Run Specific Model + Option
 
 ```bash
+# Single model + option
+./bin/bench-asr run --model qwen3_asr --option w_hotword \
+    --dataset data_to_upload/aishell_dataset/test-ne.json \
+    --wav-root /home/felix/steam/datasets/aishell
+
+# Both options of one model family, or all streaming online models
+./bin/bench-asr run --model copyne --max-samples 10
+./bin/bench-asr run --option online --max-samples 10
+
+# Or exact run_ids (see `./bin/bench-asr list-models`)
 ./bin/bench-asr run \
     --dataset data_to_upload/aishell_dataset/test-ne.json \
     --wav-root /home/felix/steam/datasets/aishell \
-    --models copyne_wo_hotword,copyne_w_hotword,zipformer_online_offline_mode,zipformer_online_online_mode \
+    --models copyne_wo_hotword,zipformer_online_online_mode \
     --max-samples 10
 ```
 

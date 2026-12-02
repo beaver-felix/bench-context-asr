@@ -15,12 +15,13 @@ import (
 // ModelSpec describes one of the 12 benchmark configurations in requirement.md.
 type ModelSpec struct {
 	RunID        string
+	Family       string // copyne | qwen3_asr | zipformer | paraformer | voxtral | doubao
 	DisplayName  string
 	Backend      string // "uv" or "go_doubao"
 	EnvName      string // uv env name when Backend == "uv"
 	RunnerScript string // relative Python runner path when Backend == "uv"
 	RunnerArgs   []string
-	Mode         string
+	Mode         string // wo_hotword | w_hotword | offline | online
 	UsesHotwords bool
 	IsStreaming  bool
 }
@@ -29,6 +30,7 @@ type ModelSpec struct {
 var BenchmarkModels = []ModelSpec{
 	{
 		RunID:        "copyne_wo_hotword",
+		Family:       "copyne",
 		DisplayName:  "CopyNE (pre-trained w/o hotword)",
 		Backend:      "uv",
 		EnvName:      "copyne",
@@ -38,6 +40,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "copyne_w_hotword",
+		Family:       "copyne",
 		DisplayName:  "CopyNE (pre-trained w/ hotword)",
 		Backend:      "uv",
 		EnvName:      "copyne",
@@ -48,6 +51,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "qwen3_asr_1_7b_wo_hotword",
+		Family:       "qwen3_asr",
 		DisplayName:  "Qwen3-ASR-1.7B (pre-trained w/o hotword)",
 		Backend:      "uv",
 		EnvName:      "qwen3_asr",
@@ -57,6 +61,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "qwen3_asr_1_7b_w_hotword",
+		Family:       "qwen3_asr",
 		DisplayName:  "Qwen3-ASR-1.7B (pre-trained w/ hotword)",
 		Backend:      "uv",
 		EnvName:      "qwen3_asr",
@@ -67,6 +72,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "zipformer_online_offline_mode",
+		Family:       "zipformer",
 		DisplayName:  "Zipformer-online-transducer (offline pre-trained)",
 		Backend:      "uv",
 		EnvName:      "zipformer",
@@ -76,6 +82,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "zipformer_online_online_mode",
+		Family:       "zipformer",
 		DisplayName:  "Zipformer-online-transducer (online pre-trained)",
 		Backend:      "uv",
 		EnvName:      "zipformer",
@@ -86,6 +93,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "paraformer_online_offline_mode",
+		Family:       "paraformer",
 		DisplayName:  "Paraformer-online-transducer (offline pre-trained)",
 		Backend:      "uv",
 		EnvName:      "paraformer",
@@ -95,6 +103,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "paraformer_online_online_mode",
+		Family:       "paraformer",
 		DisplayName:  "Paraformer-online-transducer (online pre-trained)",
 		Backend:      "uv",
 		EnvName:      "paraformer",
@@ -105,6 +114,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "voxtral_mini_4b_offline_mode",
+		Family:       "voxtral",
 		DisplayName:  "Voxtral-Mini-4B-Realtime (offline pre-trained)",
 		Backend:      "uv",
 		EnvName:      "voxtral",
@@ -114,6 +124,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "voxtral_mini_4b_online_mode",
+		Family:       "voxtral",
 		DisplayName:  "Voxtral-Mini-4B-Realtime (online pre-trained)",
 		Backend:      "uv",
 		EnvName:      "voxtral",
@@ -124,6 +135,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "doubao_asr_wo_hotword",
+		Family:       "doubao",
 		DisplayName:  "Doubao-ASR (w/o hotword)",
 		Backend:      "go_doubao",
 		EnvName:      "native-go",
@@ -132,6 +144,7 @@ var BenchmarkModels = []ModelSpec{
 	},
 	{
 		RunID:        "doubao_asr_w_hotword",
+		Family:       "doubao",
 		DisplayName:  "Doubao-ASR (w/ hotword)",
 		Backend:      "go_doubao",
 		EnvName:      "native-go",
@@ -147,6 +160,105 @@ func FindModel(runID string) (ModelSpec, bool) {
 		}
 	}
 	return ModelSpec{}, false
+}
+
+func normalizeKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.NewReplacer("-", "_", " ", "_", "/", "_").Replace(s)
+	return s
+}
+
+func canonicalFamily(raw string) (string, bool) {
+	switch normalizeKey(raw) {
+	case "copyne":
+		return "copyne", true
+	case "qwen3_asr", "qwen3", "qwen", "qwen3_asr_1_7b":
+		return "qwen3_asr", true
+	case "zipformer", "zipformer_online", "zipformer_online_transducer":
+		return "zipformer", true
+	case "paraformer", "paraformer_online", "paraformer_online_transducer":
+		return "paraformer", true
+	case "voxtral", "voxtral_mini_4b", "voxtral_realtime", "voxtral_mini_4b_realtime":
+		return "voxtral", true
+	case "doubao", "doubao_asr":
+		return "doubao", true
+	default:
+		return "", false
+	}
+}
+
+func canonicalOption(raw string) (string, bool) {
+	switch normalizeKey(raw) {
+	case "wo_hotword", "wo", "no_hotword", "without_hotword":
+		return "wo_hotword", true
+	case "w_hotword", "w", "hotword", "with_hotword":
+		return "w_hotword", true
+	case "offline", "offline_mode":
+		return "offline", true
+	case "online", "online_mode", "streaming":
+		return "online", true
+	default:
+		return "", false
+	}
+}
+
+// ResolveModels resolves explicit run_ids (--models) and/or family+option filters (--model, --option).
+// Preserves BenchmarkModels ordering and deduplicates results.
+func ResolveModels(runIDs, families, options []string) ([]string, error) {
+	if len(runIDs) == 0 && len(families) == 0 && len(options) == 0 {
+		return nil, nil
+	}
+
+	selected := make(map[string]bool)
+	for _, id := range runIDs {
+		spec, ok := FindModel(strings.TrimSpace(id))
+		if !ok {
+			return nil, fmt.Errorf("unknown model run_id %q (run `bench-asr list-models`)", id)
+		}
+		selected[spec.RunID] = true
+	}
+
+	if len(families) > 0 || len(options) > 0 {
+		famSet := make(map[string]bool, len(families))
+		for _, f := range families {
+			cf, ok := canonicalFamily(f)
+			if !ok {
+				return nil, fmt.Errorf("unknown --model %q (valid: copyne, qwen3_asr, zipformer, paraformer, voxtral, doubao)", f)
+			}
+			famSet[cf] = true
+		}
+		optSet := make(map[string]bool, len(options))
+		for _, o := range options {
+			co, ok := canonicalOption(o)
+			if !ok {
+				return nil, fmt.Errorf("unknown --option %q (valid: wo_hotword, w_hotword, offline, online)", o)
+			}
+			optSet[co] = true
+		}
+
+		matched := 0
+		for _, spec := range BenchmarkModels {
+			if len(famSet) > 0 && !famSet[spec.Family] {
+				continue
+			}
+			if len(optSet) > 0 && !optSet[spec.Mode] {
+				continue
+			}
+			selected[spec.RunID] = true
+			matched++
+		}
+		if matched == 0 {
+			return nil, fmt.Errorf("no benchmark configuration matches --model=%v --option=%v (run `bench-asr list-models`)", families, options)
+		}
+	}
+
+	out := make([]string, 0, len(selected))
+	for _, spec := range BenchmarkModels {
+		if selected[spec.RunID] {
+			out = append(out, spec.RunID)
+		}
+	}
+	return out, nil
 }
 
 type SummaryRow struct {

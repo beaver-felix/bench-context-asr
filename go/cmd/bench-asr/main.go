@@ -80,17 +80,21 @@ func main() {
 	switch sub {
 	case "list-models":
 		for _, m := range aggregate.BenchmarkModels {
-			fmt.Printf("%-34s | backend=%-9s | env=%-10s | %s\n", m.RunID, m.Backend, m.EnvName, m.DisplayName)
+			fmt.Printf("%-34s | model=%-10s | option=%-10s | env=%-10s | %s\n", m.RunID, m.Family, m.Mode, m.EnvName, m.DisplayName)
 		}
 
 	case "run":
 		fs := flag.NewFlagSet("run", flag.ExitOnError)
 		var models stringList
+		var modelFamilies stringList
+		var modelOptions stringList
 		dataset := fs.String("dataset", filepath.Join(repoRoot, "data_to_upload/aishell_dataset/test-ne.json"), "Dataset JSONL")
 		neVocab := fs.String("ne-vocab", filepath.Join(repoRoot, "data_to_upload/aishell_vocab/test_ne.vocab"), "NE vocabulary JSON")
 		wavRoot := fs.String("wav-root", "", "Optional audio root dir")
 		resultsRoot := fs.String("results-root", filepath.Join(repoRoot, "results"), "Base results output dir")
-		fs.Var(&models, "models", "Comma-separated or repeated model run_ids (default: all 12)")
+		fs.Var(&models, "models", "Comma-separated or repeated exact run_ids (default: all 12)")
+		fs.Var(&modelFamilies, "model", "Model family filter: copyne, qwen3_asr, zipformer, paraformer, voxtral, doubao (comma-separated or repeated)")
+		fs.Var(&modelOptions, "option", "Option/mode filter: wo_hotword, w_hotword, offline, online (comma-separated or repeated)")
 		skipInf := fs.Bool("skip-inference", false, "Only run evaluation and summary aggregation")
 		contErr := fs.Bool("continue-on-error", false, "Continue remaining models on error")
 		maxSamples := fs.Int("max-samples", 0, "Limit utterances for smoke testing (0 = all)")
@@ -115,13 +119,19 @@ func main() {
 			models = append(models, fs.Args()...)
 		}
 
+		resolvedModels, err := aggregate.ResolveModels(models, modelFamilies, modelOptions)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[bench] invalid selection: %v\n", err)
+			os.Exit(1)
+		}
+
 		cfg := orchestrator.Config{
 			RepoRoot:          repoRoot,
 			DatasetPath:       *dataset,
 			NEVocabPath:       *neVocab,
 			WavRoot:           *wavRoot,
 			ResultsRoot:       *resultsRoot,
-			ModelIDs:          models,
+			ModelIDs:          resolvedModels,
 			SkipInference:     *skipInf,
 			ContinueOnError:   *contErr,
 			MaxSamples:        *maxSamples,

@@ -12,6 +12,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import queue
 import sys
 import time
 from pathlib import Path
@@ -62,7 +63,7 @@ def infer_offline_batch(
 ) -> list[str]:
     inputs = processor(audios if len(audios) > 1 else audios[0], sampling_rate=16000, return_tensors="pt")
     inputs = inputs.to(model.device, dtype=model.dtype)
-    with torch.inference_mode():
+    with torch.no_grad():
         outputs = model.generate(**inputs)
     decoded = processor.batch_decode(outputs, skip_special_tokens=True)
     return [str(t).strip() for t in decoded]
@@ -123,12 +124,13 @@ def infer_online_single(
         processor.tokenizer,
         skip_special_tokens=True,
         clean_up_tokenization_spaces=True,
+        timeout=120.0,
     )
     gen_error: list[BaseException] = []
 
     def _run_generate() -> None:
         try:
-            with torch.inference_mode():
+            with torch.no_grad():
                 model.generate(
                     input_ids=first_chunk_inputs.input_ids,
                     input_features=input_features_generator(),
@@ -144,11 +146,17 @@ def infer_online_single(
 
     pieces: list[str] = []
     first_token_elapsed_sec: float | None = None
-    for text_chunk in streamer:
-        if text_chunk:
-            if first_token_elapsed_sec is None and text_chunk.strip():
-                first_token_elapsed_sec = time.perf_counter() - t_start
-            pieces.append(text_chunk)
+    try:
+        for text_chunk in streamer:
+            if text_chunk:
+                if first_token_elapsed_sec is None and text_chunk.strip():
+                    first_token_elapsed_sec = time.perf_counter() - t_start
+                pieces.append(text_chunk)
+    except queue.Empty:
+        thread.join(timeout=5.0)
+        if gen_error:
+            raise gen_error[0]
+        raise TimeoutError("Voxtral streaming generation timed out waiting for tokens")
 
     thread.join()
     if gen_error:
