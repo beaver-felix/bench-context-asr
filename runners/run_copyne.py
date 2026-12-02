@@ -211,9 +211,13 @@ def main() -> None:
     if str(copyne_dir) not in sys.path:
         sys.path.insert(0, str(copyne_dir))
 
+    import supar.modules.lstm as supar_lstm
     from supar.utils.fn import pad as supar_pad
     from utils.process import build_context_tensor, read_context_table, read_symbol_table
     from wenet.transformer.asr_model import init_asr_model
+
+    # Upstream CopyNE imports deprecated torch.nn.modules.rnn.apply_permutation; replace directly.
+    supar_lstm.apply_permutation = lambda tensor, permutation, dim=1: tensor.index_select(dim, permutation)
 
     ckpt_path = ensure_copyne_checkpoint(args.weights_dir, args.checkpoint)
     state_dict = load_checkpoint_state(ckpt_path)

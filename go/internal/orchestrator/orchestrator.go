@@ -59,12 +59,16 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 	var cleanEnv []string
 	hasLinkMode := false
 	hasPythonPath := false
+	hasUnbuffered := false
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "VIRTUAL_ENV=") {
 			continue
 		}
 		if strings.HasPrefix(kv, "UV_LINK_MODE=") {
 			hasLinkMode = true
+		}
+		if strings.HasPrefix(kv, "PYTHONUNBUFFERED=") {
+			hasUnbuffered = true
 		}
 		if strings.HasPrefix(kv, "PYTHONPATH=") {
 			hasPythonPath = true
@@ -82,6 +86,9 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 	}
 	if !hasPythonPath {
 		cleanEnv = append(cleanEnv, "PYTHONPATH="+srcPath)
+	}
+	if !hasUnbuffered {
+		cleanEnv = append(cleanEnv, "PYTHONUNBUFFERED=1")
 	}
 	cmd.Env = cleanEnv
 
