@@ -1,0 +1,28 @@
+[project]
+name = "bench-asr-qwen3-asr"
+version = "0.1.0"
+description = "Isolated uv environment for Qwen/Qwen3-ASR-1.7B-hf"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "torch>=2.5.1,<2.8.0",
+    "transformers>=5.13.0",
+    "accelerate>=1.0.0",
+    "huggingface-hub>=0.28.0",
+    "soundfile>=0.12.1",
+    "librosa>=0.10.2",
+    "soxr>=0.5.0",
+    "numpy>=1.26.0",
+    "orjson>=3.10.0",
+    "tqdm>=4.66.0",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu124" }

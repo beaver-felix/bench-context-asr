@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Inference runner for csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en.
+
+Runs in isolated `envs/paraformer` uv environment.
+Supports:
+  --mode offline : Full-utterance decoding (accept entire waveform + tail pad -> decode)
+  --mode online  : Simulated real-time chunk-by-chunk streaming with discrete-event Delay (ms)
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import sherpa_onnx
+from tqdm import tqdm
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from bench_asr.common import (
+    StreamingDelayTracker,
+    append_checkpoint_jsonl,
+    load_checkpoint_jsonl,
+    load_jsonl,
+    read_audio_float32_16k,
+    resolve_wav_path,
+    summarize_and_save_run,
+)
+
+MODEL_NAME = "sherpa-onnx-streaming-paraformer-bilingual-zh-en"
+MODEL_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{MODEL_NAME}.tar.bz2"
+
+
+def ensure_model(cache_dir: Path) -> Path:
+    model_dir = cache_dir / MODEL_NAME
+    if (model_dir / "tokens.txt").is_file() and (model_dir / "encoder.onnx").is_file():
+        return model_dir
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    archive = cache_dir / f"{MODEL_NAME}.tar.bz2"
+    if not archive.is_file():
+        print(f"[paraformer] Downloading {MODEL_URL} ...")
+        urllib.request.urlretrieve(MODEL_URL, archive)
+    print(f"[paraformer] Extracting {archive} ...")
+    if shutil.which("tar") is not None:
+        subprocess.run(["tar", "-xjf", str(archive), "-C", str(cache_dir)], check=True)
+    else:
+        with tarfile.open(archive, "r:bz2") as tf:
+            try:
+                tf.extractall(cache_dir, filter="data")
+            except TypeError:
+                tf.extractall(cache_dir)
+    if archive.is_file():
+        archive.unlink()
+    if not (model_dir / "tokens.txt").is_file():
+        raise FileNotFoundError(f"Expected model files missing in {model_dir}")
+    return model_dir
+
+
+def decode_offline(
+    recognizer: sherpa_onnx.OnlineRecognizer,
+    samples: np.ndarray,
+    sr: int,
+    tail_pad_sec: float,
+) -> tuple[str, dict[str, Any]]:
+    tail = np.zeros(int(tail_pad_sec * sr), dtype=np.float32)
+    t0 = time.perf_counter()
+    stream = recognizer.create_stream()
+    stream.accept_waveform(sr, samples)
+    if len(tail) > 0:
+        stream.accept_waveform(sr, tail)
+    stream.input_finished()
+    while recognizer.is_ready(stream):
+        recognizer.decode_stream(stream)
+    text = str(recognizer.get_result(stream)).strip()
+    t1 = time.perf_counter()
+    proc_sec = t1 - t0
+    delay_ms = proc_sec * 1000.0
+    return text, {
+        "proc_sec": round(proc_sec, 6),
+        "delay_ms": round(delay_ms, 3),
+        "algo_delay_ms": 0.0,
+        "compute_tail_delay_ms": round(delay_ms, 3),
+        "first_token_delay_ms": round(delay_ms, 3),
+    }
+
+
+def decode_online(
+    recognizer: sherpa_onnx.OnlineRecognizer,
+    samples: np.ndarray,
+    sr: int,
+    chunk_ms: float,
+    tail_pad_sec: float,
+) -> tuple[str, dict[str, Any]]:
+    audio_sec = len(samples) / float(sr)
+    chunk_samples = max(1, int(round(sr * (chunk_ms / 1000.0))))
+    tail = np.zeros(int(tail_pad_sec * sr), dtype=np.float32)
+
+    tracker = StreamingDelayTracker(audio_duration_sec=audio_sec, algo_delay_ms=chunk_ms)
+    stream = recognizer.create_stream()
+    prev_text = ""
+
+    for start in range(0, len(samples), chunk_samples):
+        chunk = samples[start : start + chunk_samples]
+        if len(chunk) == 0:
+            break
+        chunk_sec = len(chunk) / float(sr)
+        t0 = time.perf_counter()
+        stream.accept_waveform(sr, chunk)
+        while recognizer.is_ready(stream):
+            recognizer.decode_stream(stream)
+        cur_text = str(recognizer.get_result(stream)).strip()
+        t1 = time.perf_counter()
+        has_new = bool(cur_text) and cur_text != prev_text
+        if has_new:
+            prev_text = cur_text
+        tracker.on_chunk(chunk_audio_sec=chunk_sec, compute_sec=(t1 - t0), has_new_text=has_new)
+
+    t0 = time.perf_counter()
+    if len(tail) > 0:
+        stream.accept_waveform(sr, tail)
+    stream.input_finished()
+    while recognizer.is_ready(stream):
+        recognizer.decode_stream(stream)
+    final_text = str(recognizer.get_result(stream)).strip()
+    t1 = time.perf_counter()
+    tracker.on_finalize(compute_sec=(t1 - t0), has_new_text=(bool(final_text) and final_text != prev_text))
+
+    return final_text, tracker.summary()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run sherpa-onnx streaming Paraformer bilingual inference.")
+    parser.add_argument("--mode", choices=["offline", "online"], required=True)
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--wav-root", type=Path, default=None)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--cache-dir", type=Path, default=ROOT / "models_cache/paraformer")
+    parser.add_argument("--quant", choices=["fp32", "int8"], default="fp32", help="ONNX precision (fp32 = highest accuracy)")
+    parser.add_argument("--num-threads", type=int, default=4)
+    parser.add_argument("--provider", type=str, default="cpu", choices=["cpu", "cuda"])
+    parser.add_argument("--chunk-ms", type=float, default=160.0, help="Streaming feed chunk duration in ms (online mode)")
+    parser.add_argument("--tail-pad-sec", type=float, default=0.66, help="Trailing silence padding for final CIF flush")
+    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--no-resume", action="store_true")
+    args = parser.parse_args()
+
+    model_dir = ensure_model(args.cache_dir)
+    enc_file = "encoder.int8.onnx" if args.quant == "int8" else "encoder.onnx"
+    dec_file = "decoder.int8.onnx" if args.quant == "int8" else "decoder.onnx"
+    print(f"[paraformer] Loading {model_dir} ({args.quant}, mode={args.mode}, threads={args.num_threads}) ...")
+    recognizer = sherpa_onnx.OnlineRecognizer.from_paraformer(
+        tokens=str(model_dir / "tokens.txt"),
+        encoder=str(model_dir / enc_file),
+        decoder=str(model_dir / dec_file),
+        num_threads=args.num_threads,
+        sample_rate=16000,
+        feature_dim=80,
+        decoding_method="greedy_search",
+        enable_endpoint_detection=False,
+        provider=args.provider,
+    )
+
+    items = load_jsonl(args.dataset)
+    if args.max_samples is not None:
+        items = items[: args.max_samples]
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_jsonl = args.out_dir / "utterance_timings.jsonl"
+    if args.no_resume and ckpt_jsonl.is_file():
+        ckpt_jsonl.unlink()
+    done_records = load_checkpoint_jsonl(ckpt_jsonl)
+    pending = [it for it in items if str(it["key"]) not in done_records]
+
+    if pending:
+        wp0 = resolve_wav_path(pending[0]["wav"], args.wav_root)
+        s0, sr0 = read_audio_float32_16k(wp0)
+        _ = decode_offline(recognizer, s0, sr0, args.tail_pad_sec)
+
+    pbar = tqdm(pending, desc=f"Paraformer ({args.mode})", unit="utt")
+    for it in pbar:
+        key = str(it["key"])
+        wav_path = resolve_wav_path(it["wav"], args.wav_root)
+        if not wav_path.is_file():
+            raise FileNotFoundError(f"Audio file not found: {wav_path}")
+        samples, sr = read_audio_float32_16k(wav_path)
+        audio_sec = len(samples) / float(sr)
+
+        if args.mode == "offline":
+            text, stats = decode_offline(recognizer, samples, sr, args.tail_pad_sec)
+        else:
+            text, stats = decode_online(recognizer, samples, sr, args.chunk_ms, args.tail_pad_sec)
+
+        rec = {
+            "key": key,
+            "text": text,
+            "audio_sec": round(audio_sec, 6),
+            **stats,
+        }
+        append_checkpoint_jsonl(ckpt_jsonl, rec)
+        done_records[key] = rec
+
+    run_meta = {
+        "model": f"Paraformer-online-transducer ({args.mode} pre-trained)",
+        "model_name": MODEL_NAME,
+        "quant": args.quant,
+        "mode": args.mode,
+        "chunk_ms": args.chunk_ms if args.mode == "online" else None,
+        "tail_pad_sec": args.tail_pad_sec,
+        "num_threads": args.num_threads,
+        "provider": args.provider,
+    }
+    timing = summarize_and_save_run(args.out_dir, run_meta, items, done_records)
+    print(
+        f"[paraformer] Finished ({args.mode}): utts={timing['num_utterances']}, "
+        f"proc={timing['processing_time_sec']:.2f}s, audio={timing['total_audio_sec']:.2f}s, "
+        f"RTF={timing['rtf']:.4f}, delay={timing['delay_ms']:.1f}ms"
+    )
+
+
+if __name__ == "__main__":
+    main()

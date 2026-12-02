@@ -1,0 +1,6 @@
+- [CopyNE](https://github.com/zsLin177/CopyNE), conf/copyne-conformer.yaml weight: https://drive.google.com/drive/folders/1KP6JD7vFNkeo9ZWKba0ToDpQzd4Z1lhT
+- [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf)
+- [Zipformer-online-transducer](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-transducer/zipformer-transducer-models.html#sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30-chinese)
+- [Paraformer-online-transducer](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-paraformer/paraformer-models.html#csukuangfj-sherpa-onnx-streaming-paraformer-bilingual-zh-en-chinese-english)
+- [Voxtral-Mini-4B-Realtime](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602)
+- [Doubao-ASR](https://github.com/vahnxu/doubao-asr)?
