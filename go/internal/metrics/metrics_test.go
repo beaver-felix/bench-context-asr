@@ -601,12 +601,79 @@ func TestAggregationMarkdownAndCSV(t *testing.T) {
 	}
 }
 
+func TestComputeDelayMetricsAlgoAndE2ELag(t *testing.T) {
+	items := []iox.DatasetItem{
+		{
+			Key: "u1",
+			Txt: "我爱北京天安门",
+			NeLst: []iox.NESpan{
+				{Type: "GPE", Start: 2, End: 3},
+			},
+		},
+	}
+	// Prediction matches "我爱北京" committed at t=4.0s (wall=4.3s) and "天安门" at t=4.5s (wall=4.8s), plus spurious NE "上海"
+	preds := map[string]string{"u1": "我爱北京天安门上海"}
+	traces := map[string]iox.CommitTrace{
+		"u1": {
+			Key:                 "u1",
+			Prediction:          "我爱北京天安门上海",
+			DurationS:           4.5,
+			ChunkMs:             2000.0,
+			HoldTokens:          3,
+			StableUpdates:       2,
+			NChunks:             3,
+			RevisedTokens:       2,
+			FinalFlushChars:     5,
+			TotalCommittedChars: 9,
+			Commits: []iox.CommitEvent{
+				{ReceivedS: 4.0, WallCommitS: 4.3, CharStart: 0, CharEnd: 4, Text: "我爱北京", IsFinal: false},
+				{ReceivedS: 4.5, WallCommitS: 4.8, CharStart: 4, CharEnd: 9, Text: "天安门上海", IsFinal: true},
+			},
+		},
+	}
+	timestamps := map[string]iox.CharTimestampEntry{
+		"u1": {
+			RefNorm:   "我爱北京天安门",
+			DurationS: 4.5,
+			CharEndS:  []float64{0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5},
+		},
+	}
+	dm := metrics.ComputeDelayMetrics(items, preds, traces, timestamps, []string{"北京", "上海"}, true)
+	if dm == nil {
+		t.Fatal("expected non-nil DelayMetrics")
+	}
+	if dm.AlignedChars != 7 {
+		t.Fatalf("expected 7 aligned chars, got %d", dm.AlignedChars)
+	}
+	// Algo lags: [3.5, 3.0, 2.5, 2.0, 2.0, 1.5, 1.0]s -> mean = 15.5/7 = 2.2142857s = 2214.29ms
+	// E2E lags: each +300ms -> mean = 2514.29ms
+	if math.Abs(*dm.AlgoCommitLagMeanMs-2214.29) > 0.05 {
+		t.Fatalf("unexpected AlgoCommitLagMeanMs: %.2f", *dm.AlgoCommitLagMeanMs)
+	}
+	if math.Abs(*dm.E2ECommitLagMeanMs-2514.29) > 0.05 {
+		t.Fatalf("unexpected E2ECommitLagMeanMs: %.2f", *dm.E2ECommitLagMeanMs)
+	}
+	if *dm.E2ECommitLagMeanMs < *dm.AlgoCommitLagMeanMs {
+		t.Fatalf("E2E lag %.2f must be >= Algo lag %.2f", *dm.E2ECommitLagMeanMs, *dm.AlgoCommitLagMeanMs)
+	}
+	if dm.SpuriousNEAudioPct != 100.0 || dm.SpuriousNEAvgCount != 1.0 {
+		t.Fatalf("expected spurious NE '上海' detected (100%%, 1.0), got %.2f%% %.2f", dm.SpuriousNEAudioPct, dm.SpuriousNEAvgCount)
+	}
+	if dm.MeanRevisions != 2.0 {
+		t.Fatalf("expected MeanRevisions=2.0, got %.2f", dm.MeanRevisions)
+	}
+}
+
 func TestNoPassInRemainingPythonExceptBlocks(t *testing.T) {
 	root := repoRoot(t)
 	script := `
 import ast, pathlib, sys
 root = pathlib.Path(sys.argv[1])
-files = list((root / "src" / "bench_asr").glob("*.py")) + list((root / "runners").glob("*.py"))
+files = (
+    list((root / "src" / "bench_asr").glob("*.py"))
+    + list((root / "runners").glob("*.py"))
+    + [root / "scripts" / "build_char_timestamps.py"]
+)
 violations = []
 for p in files:
     tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))

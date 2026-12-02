@@ -12,7 +12,7 @@ import (
 	"bench-context-asr/internal/metrics"
 )
 
-// ModelSpec describes one of the 12 benchmark configurations in requirement.md.
+// ModelSpec describes one benchmark configuration (baseline or generalized delayed).
 type ModelSpec struct {
 	RunID        string
 	Family       string // copyne | qwen3_asr | zipformer | paraformer | voxtral | doubao
@@ -22,6 +22,7 @@ type ModelSpec struct {
 	RunnerScript string // relative Python runner path when Backend == "uv"
 	RunnerArgs   []string
 	Mode         string // wo_hotword | w_hotword | offline | online
+	DelayPolicy  string // "" (baseline) | "stability_holdback"
 	UsesHotwords bool
 	IsStreaming  bool
 }
@@ -153,8 +154,136 @@ var BenchmarkModels = []ModelSpec{
 	},
 }
 
+// DelayedBenchmarkModels lists all 9 generalized delayed configurations (Stability S=2 + Holdback H=3 @ 2000ms).
+var DelayedBenchmarkModels = []ModelSpec{
+	{
+		RunID:        "copyne_wo_hotword_delayed",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/o hotword, S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "wo_hotword"},
+		Mode:         "wo_hotword",
+		DelayPolicy:  "stability_holdback",
+	},
+	{
+		RunID:        "copyne_w_hotword_delayed",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/ hotword, S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "w_hotword"},
+		Mode:         "w_hotword",
+		DelayPolicy:  "stability_holdback",
+		UsesHotwords: true,
+	},
+	{
+		RunID:        "qwen3_asr_1_7b_wo_hotword_delayed",
+		Family:       "qwen3_asr",
+		DisplayName:  "Qwen3-ASR-1.7B (w/o hotword, S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "qwen3_asr",
+		RunnerScript: "runners/run_qwen3_asr.py",
+		RunnerArgs:   []string{"--mode", "wo_hotword"},
+		Mode:         "wo_hotword",
+		DelayPolicy:  "stability_holdback",
+	},
+	{
+		RunID:        "qwen3_asr_1_7b_w_hotword_delayed",
+		Family:       "qwen3_asr",
+		DisplayName:  "Qwen3-ASR-1.7B (w/ hotword, S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "qwen3_asr",
+		RunnerScript: "runners/run_qwen3_asr.py",
+		RunnerArgs:   []string{"--mode", "w_hotword"},
+		Mode:         "w_hotword",
+		DelayPolicy:  "stability_holdback",
+		UsesHotwords: true,
+	},
+	{
+		RunID:        "zipformer_online_delayed",
+		Family:       "zipformer",
+		DisplayName:  "Zipformer-online-transducer (S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "zipformer",
+		RunnerScript: "runners/run_zipformer.py",
+		RunnerArgs:   []string{"--mode", "online"},
+		Mode:         "online",
+		DelayPolicy:  "stability_holdback",
+		IsStreaming:  true,
+	},
+	{
+		RunID:        "paraformer_online_delayed",
+		Family:       "paraformer",
+		DisplayName:  "Paraformer-online-transducer (S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "paraformer",
+		RunnerScript: "runners/run_paraformer.py",
+		RunnerArgs:   []string{"--mode", "online"},
+		Mode:         "online",
+		DelayPolicy:  "stability_holdback",
+		IsStreaming:  true,
+	},
+	{
+		RunID:        "voxtral_mini_4b_delayed",
+		Family:       "voxtral",
+		DisplayName:  "Voxtral-Mini-4B-Realtime (S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "voxtral",
+		RunnerScript: "runners/run_voxtral.py",
+		RunnerArgs:   []string{"--mode", "online"},
+		Mode:         "online",
+		DelayPolicy:  "stability_holdback",
+		IsStreaming:  true,
+	},
+	{
+		RunID:        "doubao_asr_wo_hotword_delayed",
+		Family:       "doubao",
+		DisplayName:  "Doubao-ASR (w/o hotword, S2+H3 @ 2000ms)",
+		Backend:      "go_doubao",
+		EnvName:      "native-go",
+		Mode:         "wo_hotword",
+		DelayPolicy:  "stability_holdback",
+		UsesHotwords: false,
+	},
+	{
+		RunID:        "doubao_asr_w_hotword_delayed",
+		Family:       "doubao",
+		DisplayName:  "Doubao-ASR (w/ hotword, S2+H3 @ 2000ms)",
+		Backend:      "go_doubao",
+		EnvName:      "native-go",
+		Mode:         "w_hotword",
+		DelayPolicy:  "stability_holdback",
+		UsesHotwords: true,
+	},
+}
+
+func ModelsForSuite(suite string) ([]ModelSpec, error) {
+	switch strings.ToLower(strings.TrimSpace(suite)) {
+	case "", "baseline":
+		return BenchmarkModels, nil
+	case "delayed":
+		return DelayedBenchmarkModels, nil
+	default:
+		return nil, fmt.Errorf("unknown suite %q (valid: baseline, delayed)", suite)
+	}
+}
+
 func FindModel(runID string) (ModelSpec, bool) {
-	for _, m := range BenchmarkModels {
+	if m, ok := FindModelInSuite("baseline", runID); ok {
+		return m, true
+	}
+	return FindModelInSuite("delayed", runID)
+}
+
+func FindModelInSuite(suite, runID string) (ModelSpec, bool) {
+	list, err := ModelsForSuite(suite)
+	if err != nil {
+		return ModelSpec{}, false
+	}
+	for _, m := range list {
 		if m.RunID == runID {
 			return m, true
 		}
@@ -202,18 +331,27 @@ func canonicalOption(raw string) (string, bool) {
 	}
 }
 
-// ResolveModels resolves explicit run_ids (--models) and/or family+option filters (--model, --option).
-// Preserves BenchmarkModels ordering and deduplicates results.
+// ResolveModels resolves explicit run_ids (--models) and/or family+option filters (--model, --option)
+// against the baseline suite.
 func ResolveModels(runIDs, families, options []string) ([]string, error) {
+	return ResolveModelsForSuite("baseline", runIDs, families, options)
+}
+
+// ResolveModelsForSuite resolves filters against either "baseline" or "delayed" suite.
+func ResolveModelsForSuite(suite string, runIDs, families, options []string) ([]string, error) {
+	catalog, err := ModelsForSuite(suite)
+	if err != nil {
+		return nil, err
+	}
 	if len(runIDs) == 0 && len(families) == 0 && len(options) == 0 {
 		return nil, nil
 	}
 
 	selected := make(map[string]bool)
 	for _, id := range runIDs {
-		spec, ok := FindModel(strings.TrimSpace(id))
+		spec, ok := FindModelInSuite(suite, strings.TrimSpace(id))
 		if !ok {
-			return nil, fmt.Errorf("unknown model run_id %q (run `bench-asr list-models`)", id)
+			return nil, fmt.Errorf("unknown model run_id %q for suite %q (run `bench-asr list-models --suite %s`)", id, suite, suite)
 		}
 		selected[spec.RunID] = true
 	}
@@ -237,7 +375,7 @@ func ResolveModels(runIDs, families, options []string) ([]string, error) {
 		}
 
 		matched := 0
-		for _, spec := range BenchmarkModels {
+		for _, spec := range catalog {
 			if len(famSet) > 0 && !famSet[spec.Family] {
 				continue
 			}
@@ -248,12 +386,12 @@ func ResolveModels(runIDs, families, options []string) ([]string, error) {
 			matched++
 		}
 		if matched == 0 {
-			return nil, fmt.Errorf("no benchmark configuration matches --model=%v --option=%v (run `bench-asr list-models`)", families, options)
+			return nil, fmt.Errorf("no %s configuration matches --model=%v --option=%v (run `bench-asr list-models --suite %s`)", suite, families, options, suite)
 		}
 	}
 
 	out := make([]string, 0, len(selected))
-	for _, spec := range BenchmarkModels {
+	for _, spec := range catalog {
 		if selected[spec.RunID] {
 			out = append(out, spec.RunID)
 		}
@@ -291,6 +429,16 @@ type SummaryRow struct {
 	RTF                 *float64 `json:"rtf"`
 	StrictNoTNNECER     *float64 `json:"strict_no_tn_ne_cer"`
 	StrictNoTNUCER      *float64 `json:"strict_no_tn_u_cer"`
+	AlgoCommitLagMeanMs *float64 `json:"algo_commit_lag_mean_ms,omitempty"`
+	AlgoCommitLagP50Ms  *float64 `json:"algo_commit_lag_p50_ms,omitempty"`
+	AlgoCommitLagP95Ms  *float64 `json:"algo_commit_lag_p95_ms,omitempty"`
+	E2ECommitLagMeanMs  *float64 `json:"e2e_commit_lag_mean_ms,omitempty"`
+	E2ECommitLagP50Ms   *float64 `json:"e2e_commit_lag_p50_ms,omitempty"`
+	E2ECommitLagP95Ms   *float64 `json:"e2e_commit_lag_p95_ms,omitempty"`
+	AlignedChars        *int     `json:"aligned_chars,omitempty"`
+	MeanRevisions       *float64 `json:"mean_revisions,omitempty"`
+	UncommittedFlushPct *float64 `json:"uncommitted_flush_pct,omitempty"`
+	SpuriousNEAudioPct  *float64 `json:"spurious_ne_audio_pct,omitempty"`
 	ASRDir              string   `json:"asr_dir"`
 }
 
@@ -298,8 +446,16 @@ func intPtr(v int) *int           { return &v }
 func floatPtr(v float64) *float64 { return &v }
 
 func BuildSummaryRows(resultsSplitDir string) []SummaryRow {
-	rows := make([]SummaryRow, 0, len(BenchmarkModels))
-	for _, spec := range BenchmarkModels {
+	return BuildSummaryRowsForSuite("baseline", resultsSplitDir)
+}
+
+func BuildSummaryRowsForSuite(suite, resultsSplitDir string) []SummaryRow {
+	catalog, err := ModelsForSuite(suite)
+	if err != nil {
+		catalog = BenchmarkModels
+	}
+	rows := make([]SummaryRow, 0, len(catalog))
+	for _, spec := range catalog {
 		runDir := filepath.Join(resultsSplitDir, spec.RunID)
 		var m metrics.EvalResult
 		var t iox.TimingSummary
@@ -344,6 +500,18 @@ func BuildSummaryRows(resultsSplitDir string) []SummaryRow {
 			if m.StrictNoTN != nil {
 				row.StrictNoTNNECER = floatPtr(m.StrictNoTN.NECER)
 				row.StrictNoTNUCER = floatPtr(m.StrictNoTN.UCER)
+			}
+			if m.Delay != nil {
+				row.AlgoCommitLagMeanMs = m.Delay.AlgoCommitLagMeanMs
+				row.AlgoCommitLagP50Ms = m.Delay.AlgoCommitLagP50Ms
+				row.AlgoCommitLagP95Ms = m.Delay.AlgoCommitLagP95Ms
+				row.E2ECommitLagMeanMs = m.Delay.E2ECommitLagMeanMs
+				row.E2ECommitLagP50Ms = m.Delay.E2ECommitLagP50Ms
+				row.E2ECommitLagP95Ms = m.Delay.E2ECommitLagP95Ms
+				row.AlignedChars = intPtr(m.Delay.AlignedChars)
+				row.MeanRevisions = floatPtr(m.Delay.MeanRevisions)
+				row.UncommittedFlushPct = floatPtr(m.Delay.UncommittedFlushPct)
+				row.SpuriousNEAudioPct = floatPtr(m.Delay.SpuriousNEAudioPct)
 			}
 		}
 		if hasT {
@@ -445,6 +613,36 @@ func RenderDiagnosticMarkdown(rows []SummaryRow) string {
 	return sb.String()
 }
 
+func fmtTripleMs(a, b, c *float64) string {
+	if a == nil && b == nil && c == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%s / %s / %s", fmtNum(a, 1), fmtNum(b, 1), fmtNum(c, 1))
+}
+
+// RenderDelayLagMarkdown renders commit-lag (algorithmic & end-to-end) and stability diagnostics.
+func RenderDelayLagMarkdown(rows []SummaryRow) string {
+	var sb strings.Builder
+	sb.WriteString("| model | Algo-Lag mean / p50 / p95 (ms) | E2E-Lag mean / p50 / p95 (ms) | Aligned Chars | Revisions/utt | Final-Flush % | Spurious NE % |\n")
+	sb.WriteString("| ----- | ------------------------------ | ----------------------------- | ------------- | ------------- | ------------- | ------------- |\n")
+	for _, r := range rows {
+		aligned := "-"
+		if r.AlignedChars != nil {
+			aligned = strconv.Itoa(*r.AlignedChars)
+		}
+		fmt.Fprintf(&sb, "| %s | %s | %s | %s | %s | %s | %s |\n",
+			r.Model,
+			fmtTripleMs(r.AlgoCommitLagMeanMs, r.AlgoCommitLagP50Ms, r.AlgoCommitLagP95Ms),
+			fmtTripleMs(r.E2ECommitLagMeanMs, r.E2ECommitLagP50Ms, r.E2ECommitLagP95Ms),
+			aligned,
+			fmtNum(r.MeanRevisions, 2),
+			fmtPct(r.UncommittedFlushPct),
+			fmtPct(r.SpuriousNEAudioPct),
+		)
+	}
+	return sb.String()
+}
+
 func csvFloat(v *float64) string {
 	if v == nil {
 		return ""
@@ -472,7 +670,11 @@ func writeSummaryCSV(path string, rows []SummaryRow) error {
 		"ne_s", "u_s", "ne_d", "u_d", "ne_i", "u_i", "ne_n", "u_n",
 		"ne_recall", "delay_ms", "algo_delay_ms", "compute_tail_delay_ms",
 		"first_token_delay_ms", "p95_delay_ms", "processing_time_sec",
-		"total_audio_sec", "rtf", "strict_no_tn_ne_cer", "strict_no_tn_u_cer", "asr_dir",
+		"total_audio_sec", "rtf", "strict_no_tn_ne_cer", "strict_no_tn_u_cer",
+		"algo_commit_lag_mean_ms", "algo_commit_lag_p50_ms", "algo_commit_lag_p95_ms",
+		"e2e_commit_lag_mean_ms", "e2e_commit_lag_p50_ms", "e2e_commit_lag_p95_ms",
+		"aligned_chars", "mean_revisions", "uncommitted_flush_pct", "spurious_ne_audio_pct",
+		"asr_dir",
 	}
 	if err := w.Write(header); err != nil {
 		return err
@@ -484,7 +686,11 @@ func writeSummaryCSV(path string, rows []SummaryRow) error {
 			csvInt(r.NES), csvInt(r.US), csvInt(r.NED), csvInt(r.UD), csvInt(r.NEI), csvInt(r.UI), csvInt(r.NEN), csvInt(r.UN),
 			csvFloat(r.NERecall), csvFloat(r.DelayMs), csvFloat(r.AlgoDelayMs), csvFloat(r.ComputeTailDelayMs),
 			csvFloat(r.FirstTokenDelayMs), csvFloat(r.P95DelayMs), csvFloat(r.ProcessingTimeSec),
-			csvFloat(r.TotalAudioSec), csvFloat(r.RTF), csvFloat(r.StrictNoTNNECER), csvFloat(r.StrictNoTNUCER), r.ASRDir,
+			csvFloat(r.TotalAudioSec), csvFloat(r.RTF), csvFloat(r.StrictNoTNNECER), csvFloat(r.StrictNoTNUCER),
+			csvFloat(r.AlgoCommitLagMeanMs), csvFloat(r.AlgoCommitLagP50Ms), csvFloat(r.AlgoCommitLagP95Ms),
+			csvFloat(r.E2ECommitLagMeanMs), csvFloat(r.E2ECommitLagP50Ms), csvFloat(r.E2ECommitLagP95Ms),
+			csvInt(r.AlignedChars), csvFloat(r.MeanRevisions), csvFloat(r.UncommittedFlushPct), csvFloat(r.SpuriousNEAudioPct),
+			r.ASRDir,
 		}
 		if err := w.Write(rec); err != nil {
 			return err
@@ -502,15 +708,37 @@ type SummaryArtifacts struct {
 }
 
 func SaveSummaryArtifacts(resultsSplitDir string) (SummaryArtifacts, error) {
+	return SaveSummaryArtifactsForSuite("baseline", resultsSplitDir)
+}
+
+func SaveSummaryArtifactsForSuite(suite, resultsSplitDir string) (SummaryArtifacts, error) {
 	if err := os.MkdirAll(resultsSplitDir, 0o755); err != nil {
 		return SummaryArtifacts{}, err
 	}
-	rows := BuildSummaryRows(resultsSplitDir)
+	rows := BuildSummaryRowsForSuite(suite, resultsSplitDir)
 
-	fullMD := "# Contextual & Streaming ASR Benchmark Results\n\n" +
+	hasDelay := strings.EqualFold(strings.TrimSpace(suite), "delayed")
+	if !hasDelay {
+		for _, r := range rows {
+			if r.AlgoCommitLagMeanMs != nil || r.MeanRevisions != nil {
+				hasDelay = true
+				break
+			}
+		}
+	}
+
+	title := "# Contextual & Streaming ASR Benchmark Results\n\n"
+	if strings.EqualFold(strings.TrimSpace(suite), "delayed") {
+		title = "# Generalized Delayed ASR Benchmark Results (Stability S=2 + Holdback H=3 @ 2000ms)\n\n"
+	}
+	fullMD := title +
 		"## Primary Benchmark Table\n\n" +
-		RenderRequirementMarkdown(rows) +
-		"\n## Supplementary Diagnostics\n\n" +
+		RenderRequirementMarkdown(rows)
+	if hasDelay {
+		fullMD += "\n## Commit-Lag & Stability Diagnostics\n\n" +
+			RenderDelayLagMarkdown(rows)
+	}
+	fullMD += "\n## Supplementary Diagnostics\n\n" +
 		RenderDiagnosticMarkdown(rows)
 
 	mdPath := filepath.Join(resultsSplitDir, "summary.md")

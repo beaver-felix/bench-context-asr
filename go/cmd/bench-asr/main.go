@@ -79,8 +79,16 @@ func main() {
 
 	switch sub {
 	case "list-models":
-		for _, m := range aggregate.BenchmarkModels {
-			fmt.Printf("%-34s | model=%-10s | option=%-10s | env=%-10s | %s\n", m.RunID, m.Family, m.Mode, m.EnvName, m.DisplayName)
+		fs := flag.NewFlagSet("list-models", flag.ExitOnError)
+		suite := fs.String("suite", "baseline", "Suite: baseline (12 configs) | delayed (9 S2+H3 @ 2000ms configs)")
+		_ = fs.Parse(os.Args[2:])
+		list, err := aggregate.ModelsForSuite(*suite)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[bench] %v\n", err)
+			os.Exit(1)
+		}
+		for _, m := range list {
+			fmt.Printf("%-36s | model=%-10s | option=%-10s | env=%-10s | %s\n", m.RunID, m.Family, m.Mode, m.EnvName, m.DisplayName)
 		}
 
 	case "run":
@@ -88,11 +96,13 @@ func main() {
 		var models stringList
 		var modelFamilies stringList
 		var modelOptions stringList
+		suite := fs.String("suite", "baseline", "Suite: baseline | delayed (generalized Stability+Holdback)")
 		dataset := fs.String("dataset", filepath.Join(repoRoot, "data_to_upload/aishell_dataset/test-ne.json"), "Dataset JSONL")
 		neVocab := fs.String("ne-vocab", filepath.Join(repoRoot, "data_to_upload/aishell_vocab/test_ne.vocab"), "NE vocabulary JSON")
+		timestampsPath := fs.String("timestamps", "", "Optional shared reference char timestamps JSON (auto-detected if next to dataset)")
 		wavRoot := fs.String("wav-root", "", "Optional audio root dir")
 		resultsRoot := fs.String("results-root", filepath.Join(repoRoot, "results"), "Base results output dir")
-		fs.Var(&models, "models", "Comma-separated or repeated exact run_ids (default: all 12)")
+		fs.Var(&models, "models", "Comma-separated or repeated exact run_ids (default: all in suite)")
 		fs.Var(&modelFamilies, "model", "Model family filter: copyne, qwen3_asr, zipformer, paraformer, voxtral, doubao (comma-separated or repeated)")
 		fs.Var(&modelOptions, "option", "Option/mode filter: wo_hotword, w_hotword, offline, online (comma-separated or repeated)")
 		skipInf := fs.Bool("skip-inference", false, "Only run evaluation and summary aggregation")
@@ -108,7 +118,9 @@ func main() {
 		voxtralBS := fs.Int("voxtral-batch-size", 1, "Voxtral offline batch size")
 		useKernels := fs.Bool("use-kernels", false, "Enable Transformers Hub kernels for Qwen3-ASR / Voxtral")
 		sherpaThreads := fs.Int("sherpa-threads", 4, "sherpa-onnx CPU threads")
-		chunkMs := fs.Float64("chunk-ms", 160.0, "Online streaming chunk size (ms)")
+		chunkMs := fs.Float64("chunk-ms", 0.0, "Streaming/commit chunk size in ms (default: 160 for baseline, 2000 for delayed)")
+		holdTokens := fs.Int("hold-tokens", 3, "Trailing holdback H for --suite delayed")
+		stableUpdates := fs.Int("stable-updates", 2, "Consecutive stable updates S for --suite delayed")
 		paraQuant := fs.String("paraformer-quant", "fp32", "Paraformer ONNX precision: fp32 | int8")
 		doubaoTier := fs.String("doubao-tier", "express", "Doubao tier: express | standard")
 		doubaoConc := fs.Int("doubao-concurrency", 4, "Doubao concurrent requests")
@@ -119,7 +131,16 @@ func main() {
 			models = append(models, fs.Args()...)
 		}
 
-		resolvedModels, err := aggregate.ResolveModels(models, modelFamilies, modelOptions)
+		resolvedChunkMs := *chunkMs
+		if resolvedChunkMs <= 0 {
+			if strings.EqualFold(strings.TrimSpace(*suite), "delayed") {
+				resolvedChunkMs = 2000.0
+			} else {
+				resolvedChunkMs = 160.0
+			}
+		}
+
+		resolvedModels, err := aggregate.ResolveModelsForSuite(*suite, models, modelFamilies, modelOptions)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[bench] invalid selection: %v\n", err)
 			os.Exit(1)
@@ -127,8 +148,10 @@ func main() {
 
 		cfg := orchestrator.Config{
 			RepoRoot:          repoRoot,
+			Suite:             *suite,
 			DatasetPath:       *dataset,
 			NEVocabPath:       *neVocab,
+			TimestampsPath:    *timestampsPath,
 			WavRoot:           *wavRoot,
 			ResultsRoot:       *resultsRoot,
 			ModelIDs:          resolvedModels,
@@ -145,7 +168,9 @@ func main() {
 			VoxtralBatchSize:  *voxtralBS,
 			UseKernels:        *useKernels,
 			SherpaThreads:     *sherpaThreads,
-			ChunkMs:           *chunkMs,
+			ChunkMs:           resolvedChunkMs,
+			HoldTokens:        *holdTokens,
+			StableUpdates:     *stableUpdates,
 			ParaformerQuant:   *paraQuant,
 			DoubaoTier:        *doubaoTier,
 			DoubaoConcurrency: *doubaoConc,
@@ -157,8 +182,10 @@ func main() {
 
 	case "eval":
 		fs := flag.NewFlagSet("eval", flag.ExitOnError)
+		suite := fs.String("suite", "baseline", "Suite: baseline | delayed")
 		dataset := fs.String("dataset", filepath.Join(repoRoot, "data_to_upload/aishell_dataset/test-ne.json"), "Reference dataset JSONL")
 		neVocab := fs.String("ne-vocab", filepath.Join(repoRoot, "data_to_upload/aishell_vocab/test_ne.vocab"), "NE vocabulary JSON")
+		timestampsPath := fs.String("timestamps", "", "Optional shared reference char timestamps JSON (auto-detected if next to dataset)")
 		runDir := fs.String("run-dir", "", "Evaluate single run directory containing pred.asr")
 		asrFile := fs.String("asr-file", "", "Optional explicit .asr file path")
 		resultsDir := fs.String("results-dir", "", "Evaluate all runs in split directory and emit summary.md/csv/json")
@@ -173,6 +200,7 @@ func main() {
 			MinNELen:          *minNELen,
 			ComputeWER:        true,
 			IncludeStrictNoTN: true,
+			TimestampsPath:    *timestampsPath,
 		}
 		if *runDir != "" {
 			m, err := orchestrator.EvaluateRunDir(*dataset, *neVocab, *runDir, *asrFile, opts)
@@ -190,13 +218,18 @@ func main() {
 			fmt.Printf("[eval] %s: CER=%.2f%% | NE-CER=%.2f%% | NE-WER=%.2f%% | U-CER=%.2f%% | U-WER=%.2f%% | NE-Recall=%.2f%% (NE S/D/I/N=%d/%d/%d/%d, U S/D/I/N=%d/%d/%d/%d)\n",
 				filepath.Base(*runDir), m.CER, m.NECER, neWER, m.UCER, uWER, m.NERecall,
 				m.NES, m.NED, m.NEI, m.NEN, m.US, m.UD, m.UI, m.UN)
+			if m.Delay != nil && m.Delay.AlgoCommitLagMeanMs != nil && m.Delay.E2ECommitLagMeanMs != nil {
+				fmt.Printf("[eval] %s delay: Algo-Lag=%.1fms | E2E-Lag=%.1fms | Aligned=%d | Revisions/utt=%.2f | Flush=%.1f%% | SpuriousNE=%.2f%%\n",
+					filepath.Base(*runDir), *m.Delay.AlgoCommitLagMeanMs, *m.Delay.E2ECommitLagMeanMs,
+					m.Delay.AlignedChars, m.Delay.MeanRevisions, m.Delay.UncommittedFlushPct, m.Delay.SpuriousNEAudioPct)
+			}
 			return
 		}
 		if *resultsDir == "" {
 			fmt.Fprintln(os.Stderr, "[eval] provide either --run-dir or --results-dir")
 			os.Exit(1)
 		}
-		if _, err := orchestrator.EvaluateSplitDir(*dataset, *neVocab, *resultsDir, opts); err != nil {
+		if _, err := orchestrator.EvaluateSplitDirForSuite(*suite, *dataset, *neVocab, *resultsDir, opts); err != nil {
 			fmt.Fprintf(os.Stderr, "[eval] error: %v\n", err)
 			os.Exit(1)
 		}

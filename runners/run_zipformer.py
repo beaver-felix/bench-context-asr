@@ -36,6 +36,12 @@ from bench_asr.common import (
     resolve_wav_path,
     summarize_and_save_run,
 )
+from bench_asr.delay_policy import (
+    StabilityHoldbackController,
+    append_trace_jsonl,
+    chunk_endpoints_samples,
+    reconcile_monotonic_prefix,
+)
 
 MODEL_NAME = "sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30"
 MODEL_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{MODEL_NAME}.tar.bz2"
@@ -156,6 +162,59 @@ def decode_online(
     return final_text, tracker.summary()
 
 
+def decode_delayed(
+    recognizer: sherpa_onnx.OnlineRecognizer,
+    samples: np.ndarray,
+    sr: int,
+    chunk_ms: float,
+    tail_pad_sec: float,
+    hold_tokens: int,
+    stable_updates: int,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Native incremental streaming with Stability + Holdback commit policy at `chunk_ms` cadence."""
+    audio_sec = len(samples) / float(sr)
+    endpoints = chunk_endpoints_samples(len(samples), sample_rate=sr, chunk_ms=chunk_ms)
+    tail = np.zeros(int(tail_pad_sec * sr), dtype=np.float32)
+
+    ctrl = StabilityHoldbackController(
+        audio_duration_sec=audio_sec,
+        hold_tokens=hold_tokens,
+        stable_updates=stable_updates,
+        chunk_ms=chunk_ms,
+    )
+    stream = recognizer.create_stream()
+    prev_end = 0
+    for end in endpoints:
+        is_final = end == len(samples)
+        received_s = end / float(sr)
+        chunk = samples[prev_end:end]
+        t0 = time.perf_counter()
+        if len(chunk) > 0:
+            stream.accept_waveform(sr, chunk)
+        if is_final:
+            if len(tail) > 0:
+                stream.accept_waveform(sr, tail)
+            stream.input_finished()
+        while recognizer.is_ready(stream):
+            recognizer.decode_stream(stream)
+        cur_text = str(recognizer.get_result(stream)).strip()
+        compute_s = time.perf_counter() - t0
+
+        safe_text = reconcile_monotonic_prefix("".join(ctrl.committed), cur_text)
+        units = list(safe_text)
+        ctrl.update(
+            current_units=units,
+            received_s=received_s,
+            compute_s=compute_s,
+            is_final=is_final,
+            unit_texts=units,
+        )
+        prev_end = end
+
+    final_text = "".join(ctrl.committed).strip()
+    return final_text, ctrl.timing_stats(), ctrl.trace_record("", final_text)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run sherpa-onnx streaming Zipformer inference.")
     parser.add_argument("--mode", choices=["offline", "online"], required=True)
@@ -166,7 +225,10 @@ def main() -> None:
     parser.add_argument("--num-threads", type=int, default=4)
     parser.add_argument("--provider", type=str, default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--decoding-method", type=str, default="greedy_search", choices=["greedy_search", "modified_beam_search"])
-    parser.add_argument("--chunk-ms", type=float, default=160.0, help="Streaming chunk duration in ms (online mode)")
+    parser.add_argument("--chunk-ms", type=float, default=160.0, help="Streaming chunk duration in ms (online/delayed)")
+    parser.add_argument("--delay-policy", choices=["none", "stability_holdback"], default="none")
+    parser.add_argument("--hold-tokens", type=int, default=3, help="Trailing holdback H for stability_holdback")
+    parser.add_argument("--stable-updates", type=int, default=2, help="Consecutive stable updates S for stability_holdback")
     parser.add_argument("--tail-pad-sec", type=float, default=0.66, help="Trailing silence padding for final flush")
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--no-resume", action="store_true")
@@ -193,8 +255,12 @@ def main() -> None:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_jsonl = args.out_dir / "utterance_timings.jsonl"
-    if args.no_resume and ckpt_jsonl.is_file():
-        ckpt_jsonl.unlink()
+    trace_jsonl = args.out_dir / "commit_trace.jsonl"
+    if args.no_resume:
+        if ckpt_jsonl.is_file():
+            ckpt_jsonl.unlink()
+        if trace_jsonl.is_file():
+            trace_jsonl.unlink()
     done_records = load_checkpoint_jsonl(ckpt_jsonl)
     pending = [it for it in items if str(it["key"]) not in done_records]
 
@@ -204,7 +270,8 @@ def main() -> None:
         s0, sr0 = read_audio_float32_16k(wp0)
         _ = decode_offline(recognizer, s0, sr0, args.tail_pad_sec)
 
-    pbar = tqdm(pending, desc=f"Zipformer ({args.mode})", unit="utt")
+    desc = f"Zipformer ({args.mode}, {args.delay_policy})" if args.delay_policy != "none" else f"Zipformer ({args.mode})"
+    pbar = tqdm(pending, desc=desc, unit="utt")
     for it in pbar:
         key = str(it["key"])
         wav_path = resolve_wav_path(it["wav"], args.wav_root)
@@ -213,7 +280,13 @@ def main() -> None:
         samples, sr = read_audio_float32_16k(wav_path)
         audio_sec = len(samples) / float(sr)
 
-        if args.mode == "offline":
+        if args.delay_policy != "none":
+            text, stats, trace = decode_delayed(
+                recognizer, samples, sr, args.chunk_ms, args.tail_pad_sec, args.hold_tokens, args.stable_updates
+            )
+            trace["key"] = key
+            append_trace_jsonl(trace_jsonl, trace)
+        elif args.mode == "offline":
             text, stats = decode_offline(recognizer, samples, sr, args.tail_pad_sec)
         else:
             text, stats = decode_online(recognizer, samples, sr, args.chunk_ms, args.tail_pad_sec)
@@ -227,11 +300,19 @@ def main() -> None:
         append_checkpoint_jsonl(ckpt_jsonl, rec)
         done_records[key] = rec
 
+    model_label = f"Zipformer-online-transducer ({args.mode} pre-trained)"
+    if args.delay_policy != "none":
+        model_label = (
+            f"Zipformer-online-transducer (S{args.stable_updates}+H{args.hold_tokens} @ {int(args.chunk_ms)}ms)"
+        )
     run_meta = {
-        "model": f"Zipformer-online-transducer ({args.mode} pre-trained)",
+        "model": model_label,
         "model_name": MODEL_NAME,
         "mode": args.mode,
-        "chunk_ms": args.chunk_ms if args.mode == "online" else None,
+        "delay_policy": args.delay_policy,
+        "chunk_ms": args.chunk_ms if (args.mode == "online" or args.delay_policy != "none") else None,
+        "hold_tokens": args.hold_tokens if args.delay_policy != "none" else None,
+        "stable_updates": args.stable_updates if args.delay_policy != "none" else None,
         "tail_pad_sec": args.tail_pad_sec,
         "decoding_method": args.decoding_method,
         "num_threads": args.num_threads,

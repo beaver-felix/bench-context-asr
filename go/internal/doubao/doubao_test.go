@@ -140,4 +140,45 @@ func TestRunSkipsWithoutAPIKey(t *testing.T) {
 	if !errors.Is(err, doubao.ErrMissingAPIKey) {
 		t.Fatalf("expected ErrMissingAPIKey, got %v", err)
 	}
+	_, err = doubao.RunDelayed(context.Background(), doubao.RunConfig{
+		Mode:   "w_hotword",
+		OutDir: t.TempDir(),
+	}, 2000.0, 3, 2)
+	if !errors.Is(err, doubao.ErrMissingAPIKey) {
+		t.Fatalf("expected ErrMissingAPIKey in RunDelayed, got %v", err)
+	}
+}
+
+func TestStabilityHoldbackControllerAndEndpoints(t *testing.T) {
+	// 4.5s @ 16kHz = 72000 frames -> endpoints at 32000 (2.0s), 64000 (4.0s), 72000 (4.5s)
+	pts := doubao.ChunkEndpointsFrames(72000, 16000, 2000.0)
+	if len(pts) != 3 || pts[0] != 32000 || pts[1] != 64000 || pts[2] != 72000 {
+		t.Fatalf("unexpected chunk endpoints: %v", pts)
+	}
+
+	ctrl := doubao.NewStabilityHoldbackController(4.5, 3, 2, 2000.0)
+	// Chunk 1 (t=2.0s, compute=0.2s): 6 chars, age=1 (<2) -> commit 0
+	ctrl.Update("我爱北京天安", 2.0, 0.2, false)
+	if len(ctrl.Committed) != 0 {
+		t.Fatalf("expected 0 committed after chunk 1 (S=2), got %q", string(ctrl.Committed))
+	}
+	// Chunk 2 (t=4.0s, compute=0.3s): 7 chars matching first 6 -> stable=6, holdback 7-3=4 -> commit 4 ("我爱北京")
+	ctrl.Update("我爱北京天安门", 4.0, 0.3, false)
+	if string(ctrl.Committed) != "我爱北京" {
+		t.Fatalf("expected committed '我爱北京' after chunk 2 (S=2, H=3), got %q", string(ctrl.Committed))
+	}
+	// Chunk 3 (t=4.5s final, compute=0.25s): flush remaining 3 chars ("天安门")
+	ctrl.Update("我爱北京天安门", 4.5, 0.25, true)
+	if string(ctrl.Committed) != "我爱北京天安门" {
+		t.Fatalf("expected full final commit, got %q", string(ctrl.Committed))
+	}
+	if len(ctrl.Commits) != 2 || ctrl.FinalFlushChars != 3 || ctrl.TotalCommittedChar != 7 {
+		t.Fatalf("unexpected commit trace summary: commits=%+v flush=%d total=%d", ctrl.Commits, ctrl.FinalFlushChars, ctrl.TotalCommittedChar)
+	}
+	if ctrl.Commits[0].ReceivedS != 4.0 || ctrl.Commits[0].WallCommitS != 4.3 {
+		t.Fatalf("unexpected chunk 2 commit times: %+v", ctrl.Commits[0])
+	}
+	if ctrl.Commits[1].ReceivedS != 4.5 || ctrl.Commits[1].WallCommitS != 4.75 {
+		t.Fatalf("unexpected final commit times: %+v", ctrl.Commits[1])
+	}
 }

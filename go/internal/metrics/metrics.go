@@ -81,6 +81,21 @@ type StrictMetrics struct {
 	UN       int      `json:"u_n"`
 }
 
+type DelayMetrics struct {
+	AlgoCommitLagMeanMs *float64 `json:"algo_commit_lag_mean_ms"`
+	AlgoCommitLagP50Ms  *float64 `json:"algo_commit_lag_p50_ms"`
+	AlgoCommitLagP95Ms  *float64 `json:"algo_commit_lag_p95_ms"`
+	E2ECommitLagMeanMs  *float64 `json:"e2e_commit_lag_mean_ms"`
+	E2ECommitLagP50Ms   *float64 `json:"e2e_commit_lag_p50_ms"`
+	E2ECommitLagP95Ms   *float64 `json:"e2e_commit_lag_p95_ms"`
+	AlignedChars        int      `json:"aligned_chars"`
+	TracedUtterances    int      `json:"traced_utterances"`
+	MeanRevisions       float64  `json:"mean_revisions"`
+	UncommittedFlushPct float64  `json:"uncommitted_flush_pct"`
+	SpuriousNEAudioPct  float64  `json:"spurious_ne_audio_pct"`
+	SpuriousNEAvgCount  float64  `json:"spurious_ne_avg_count"`
+}
+
 type EvalResult struct {
 	Dataset             string                       `json:"dataset,omitempty"`
 	ASRFile             string                       `json:"asr_file,omitempty"`
@@ -116,6 +131,7 @@ type EvalResult struct {
 	TotalC              int                          `json:"total_c"`
 	WordCounts          *WordCounts                  `json:"word_counts"`
 	ByEntityType        map[string]EntityTypeMetrics `json:"by_entity_type"`
+	Delay               *DelayMetrics                `json:"delay_metrics,omitempty"`
 	StrictNoTN          *StrictMetrics               `json:"strict_no_tn,omitempty"`
 }
 
@@ -126,6 +142,8 @@ type EvalOptions struct {
 	MinNELen          int
 	ComputeWER        bool
 	IncludeStrictNoTN bool
+	CommitTracePath   string
+	TimestampsPath    string
 }
 
 // EditDistanceAlign computes exact minimum edit distance matching CopyNE/tools/compute-wer.py
@@ -625,6 +643,165 @@ func EvaluatePredictions(items []iox.DatasetItem, preds map[string]string, opts 
 	return res, nil
 }
 
+func normCharsForLag(text string, normalizeNumbers bool) []string {
+	s := textnorm.PreprocessText(text, normalizeNumbers, false, true)
+	out := make([]string, 0, len(s))
+	for _, r := range s {
+		if textnorm.IsIgnoredRune(r) {
+			continue
+		}
+		out = append(out, string(r))
+	}
+	return out
+}
+
+func countSpuriousDictMentions(vocabSet map[string]struct{}, maxLen int, refNorm, hypNorm string) int {
+	if len(vocabSet) == 0 || maxLen < 2 || hypNorm == "" {
+		return 0
+	}
+	runes := []rune(hypNorm)
+	n := len(runes)
+	found := make(map[string]struct{})
+	for i := 0; i < n; i++ {
+		hi := i + maxLen
+		if hi > n {
+			hi = n
+		}
+		for j := i + 2; j <= hi; j++ {
+			cand := string(runes[i:j])
+			if _, ok := vocabSet[cand]; ok && !strings.Contains(refNorm, cand) {
+				found[cand] = struct{}{}
+			}
+		}
+	}
+	return len(found)
+}
+
+// ComputeDelayMetrics scores commit lag (algorithmic & end-to-end), revision counts,
+// final-flush ratio, and spurious dictionary NE mentions from commit_trace.jsonl + shared char timestamps.
+func ComputeDelayMetrics(
+	items []iox.DatasetItem,
+	preds map[string]string,
+	traces map[string]iox.CommitTrace,
+	timestamps map[string]iox.CharTimestampEntry,
+	neVocab []string,
+	normalizeNumbers bool,
+) *DelayMetrics {
+	if len(traces) == 0 {
+		return nil
+	}
+
+	vocabSet := make(map[string]struct{}, len(neVocab))
+	maxNELen := 0
+	for _, w := range neVocab {
+		norm := strings.Join(normCharsForLag(w, false), "")
+		rl := len([]rune(norm))
+		if rl >= 2 {
+			vocabSet[norm] = struct{}{}
+			if rl > maxNELen {
+				maxNELen = rl
+			}
+		}
+	}
+
+	var algoLagsMs, e2eLagsMs []float64
+	tracedUtts := 0
+	totalRevisions := 0
+	totalFlushChars := 0
+	totalCommittedChars := 0
+	spuriousUtts := 0
+	spuriousTotal := 0
+
+	for _, it := range items {
+		tr, hasTrace := traces[it.Key]
+		if !hasTrace {
+			continue
+		}
+		tracedUtts++
+		totalRevisions += tr.RevisedTokens
+		totalFlushChars += tr.FinalFlushChars
+		totalCommittedChars += tr.TotalCommittedChars
+
+		predTxt := tr.Prediction
+		if p, ok := preds[it.Key]; ok && predTxt == "" {
+			predTxt = p
+		}
+		refStr := strings.Join(normCharsForLag(it.Txt, false), "")
+		hypStr := strings.Join(normCharsForLag(predTxt, normalizeNumbers), "")
+		sp := countSpuriousDictMentions(vocabSet, maxNELen, refStr, hypStr)
+		if sp > 0 {
+			spuriousUtts++
+			spuriousTotal += sp
+		}
+
+		ts, hasTS := timestamps[it.Key]
+		if !hasTS || len(ts.CharEndS) == 0 {
+			continue
+		}
+		refRunes := []rune(ts.RefNorm)
+		if len(refRunes) != len(ts.CharEndS) {
+			continue
+		}
+		refChars := make([]string, len(refRunes))
+		for i, r := range refRunes {
+			refChars[i] = string(r)
+		}
+
+		var hypChars []string
+		var hypRecvS, hypWallS []float64
+		for _, ev := range tr.Commits {
+			chs := normCharsForLag(ev.Text, normalizeNumbers)
+			for _, ch := range chs {
+				hypChars = append(hypChars, ch)
+				hypRecvS = append(hypRecvS, ev.ReceivedS)
+				hypWallS = append(hypWallS, ev.WallCommitS)
+			}
+		}
+		if len(hypChars) == 0 {
+			continue
+		}
+
+		align := EditDistanceAlign(refChars, hypChars)
+		ri, hi := 0, 0
+		for col, op := range align.Ops {
+			rTok := align.AlignedLab[col]
+			hTok := align.AlignedRec[col]
+			if op == opCor && ri < len(ts.CharEndS) && hi < len(hypRecvS) {
+				algoLagsMs = append(algoLagsMs, (hypRecvS[hi]-ts.CharEndS[ri])*1000.0)
+				e2eLagsMs = append(e2eLagsMs, (hypWallS[hi]-ts.CharEndS[ri])*1000.0)
+			}
+			if rTok != "" {
+				ri++
+			}
+			if hTok != "" {
+				hi++
+			}
+		}
+	}
+
+	if tracedUtts == 0 {
+		return nil
+	}
+	flushPct := 0.0
+	if totalCommittedChars > 0 {
+		flushPct = float64(totalFlushChars) * 100.0 / float64(totalCommittedChars)
+	}
+	return &DelayMetrics{
+		AlgoCommitLagMeanMs: iox.MeanPtr(algoLagsMs, 2),
+		AlgoCommitLagP50Ms:  iox.PctPtr(algoLagsMs, 50, 2),
+		AlgoCommitLagP95Ms:  iox.PctPtr(algoLagsMs, 95, 2),
+		E2ECommitLagMeanMs:  iox.MeanPtr(e2eLagsMs, 2),
+		E2ECommitLagP50Ms:   iox.PctPtr(e2eLagsMs, 50, 2),
+		E2ECommitLagP95Ms:   iox.PctPtr(e2eLagsMs, 95, 2),
+		AlignedChars:        len(algoLagsMs),
+		TracedUtterances:    tracedUtts,
+		MeanRevisions:       iox.RoundTo(float64(totalRevisions)/float64(tracedUtts), 4),
+		UncommittedFlushPct: iox.RoundTo(flushPct, 2),
+		SpuriousNEAudioPct:  iox.RoundTo(float64(spuriousUtts)*100.0/float64(tracedUtts), 2),
+		SpuriousNEAvgCount:  iox.RoundTo(float64(spuriousTotal)/float64(tracedUtts), 4),
+	}
+}
+
 func EvaluateASRFile(datasetJSON, asrFile, neVocabPath string, opts EvalOptions) (EvalResult, error) {
 	items, err := iox.LoadDatasetJSONL(datasetJSON)
 	if err != nil {
@@ -642,6 +819,19 @@ func EvaluateASRFile(datasetJSON, asrFile, neVocabPath string, opts EvalOptions)
 	res, err := EvaluatePredictions(items, preds, opts)
 	if err != nil {
 		return EvalResult{}, err
+	}
+	if opts.CommitTracePath != "" {
+		traces, err := iox.LoadCommitTraceJSONL(opts.CommitTracePath)
+		if err != nil {
+			return EvalResult{}, err
+		}
+		if len(traces) > 0 {
+			timestamps, err := iox.LoadCharTimestamps(opts.TimestampsPath)
+			if err != nil {
+				return EvalResult{}, err
+			}
+			res.Delay = ComputeDelayMetrics(items, preds, traces, timestamps, opts.NEVocab, opts.NormalizeNumbers)
+		}
 	}
 	res.Dataset = datasetJSON
 	res.ASRFile = asrFile

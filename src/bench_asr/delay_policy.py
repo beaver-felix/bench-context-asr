@@ -1,0 +1,263 @@
+"""Model-agnostic streaming commit controller (Stability + Holdback) for delayed ASR benchmarks.
+
+Generalizes the monotonic prefix commit policy from CopyNE streaming ablations:
+  - Holdback (H): withhold the last H output units before committing on non-final chunks.
+  - Stability / LocalAgreement (S): commit position i only after agreeing across S consecutive chunks.
+  - Atomic span protection: optionally avoid splitting active multi-unit spans (e.g., CopyNE copy actions).
+  - Monotonic prefix invariant: committed prefix never shrinks or rewrites.
+  - Discrete-event real-time wall clock:
+      wall_done_s = max(stream_clock_s, received_s) + compute_s
+    so every commit records BOTH algorithmic arrival time (`received_s`) and
+    real-time end-to-end completion time (`wall_commit_s`).
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Sequence
+
+import orjson
+
+
+def chunk_endpoints_samples(
+    total_samples: int,
+    sample_rate: int = 16000,
+    chunk_ms: float = 2000.0,
+    min_chunk_ms: float = 400.0,
+) -> list[int]:
+    """Return strictly increasing cumulative sample endpoints ending at `total_samples`."""
+    if total_samples <= 0:
+        return []
+    step = max(1, int(round(sample_rate * (chunk_ms / 1000.0))))
+    min_samples = max(1, int(round(sample_rate * (min_chunk_ms / 1000.0))))
+    points: list[int] = []
+    pos = step
+    while pos < total_samples:
+        if pos >= min_samples and (not points or pos > points[-1]):
+            points.append(pos)
+        pos += step
+    if not points or points[-1] != total_samples:
+        points.append(total_samples)
+    return points
+
+
+def chunk_endpoints_fbank(
+    total_frames: int,
+    frame_shift_ms: float = 10.0,
+    frame_length_ms: float = 25.0,
+    chunk_ms: float = 2000.0,
+    min_frames: int = 40,
+) -> list[int]:
+    """Return strictly increasing cumulative fbank frame endpoints matching CopyNE delay-ablation."""
+    if total_frames <= 0:
+        return []
+    duration_ms = (total_frames - 1) * frame_shift_ms + frame_length_ms
+    points: list[int] = []
+    t_ms = chunk_ms
+    while t_ms < duration_ms - 1e-6:
+        n = int(math.floor((t_ms - frame_length_ms) / frame_shift_ms)) + 1
+        if n >= min_frames:
+            n = min(n, total_frames)
+            if not points or n > points[-1]:
+                points.append(n)
+        t_ms += chunk_ms
+    if not points or points[-1] != total_frames:
+        points.append(total_frames)
+    return points
+
+
+def reconcile_monotonic_prefix(committed: str, current_text: str) -> str:
+    """Ensure a model's streaming hypothesis respects an already-committed immutable prefix.
+
+    Prefix-forced models (CopyNE, Qwen3-ASR) already guarantee `current_text.startswith(committed)`.
+    For native streaming decoders (sherpa-onnx, Voxtral) or API models where a rare boundary
+    revision could alter a previously committed character, keep `committed` immutable and attach
+    the longest matching suffix from `current_text`.
+    """
+    if not committed or current_text.startswith(committed):
+        return current_text
+    # Find longest suffix of `committed` matching a prefix of `current_text`, or align by length.
+    c_len = len(committed)
+    if len(current_text) <= c_len:
+        return committed
+    return committed + current_text[c_len:]
+
+
+def lcp_length(a: Sequence[Any], b: Sequence[Any]) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+class StabilityHoldbackController:
+    """Monotonic Stability (S) + Holdback (H) commit controller over discrete token or char units."""
+
+    def __init__(
+        self,
+        audio_duration_sec: float,
+        hold_tokens: int = 3,
+        stable_updates: int = 2,
+        chunk_ms: float = 2000.0,
+    ) -> None:
+        if hold_tokens < 0:
+            raise ValueError(f"hold_tokens must be >= 0, got {hold_tokens}")
+        if stable_updates < 1:
+            raise ValueError(f"stable_updates must be >= 1, got {stable_updates}")
+        self.audio_duration_sec = float(audio_duration_sec)
+        self.hold_tokens = int(hold_tokens)
+        self.stable_updates = int(stable_updates)
+        self.chunk_ms = float(chunk_ms)
+
+        self.committed: list[Any] = []
+        self.previous: list[Any] = []
+        self.ages: list[int] = []
+        self.commits: list[dict[str, Any]] = []
+        self.chunks: list[dict[str, Any]] = []
+        self.revisions: int = 0
+        self.total_compute_sec: float = 0.0
+        self.stream_clock_sec: float = 0.0
+        self.first_commit_wall_sec: float | None = None
+        self.committed_char_len: int = 0
+        self.final_flush_chars: int = 0
+
+    def update(
+        self,
+        current_units: Sequence[Any],
+        received_s: float,
+        compute_s: float,
+        is_final: bool,
+        unit_texts: Sequence[str] | None = None,
+        protected_spans: Sequence[tuple[int, int]] = (),
+    ) -> tuple[list[Any], int]:
+        """Process one chunk hypothesis and return `(new_committed_units, cut_index)`."""
+        cur = list(current_units)
+        old_cut = len(self.committed)
+        if cur[:old_cut] != self.committed:
+            raise AssertionError(
+                f"Decoder violated committed prefix: committed_len={old_cut}, cur_len={len(cur)}"
+            )
+
+        self.total_compute_sec += float(compute_s)
+        wall_done_s = max(self.stream_clock_sec, float(received_s)) + float(compute_s)
+        self.stream_clock_sec = wall_done_s
+
+        # Update consecutive agreement ages (LocalAgreement-S)
+        new_ages: list[int] = []
+        equal = True
+        for i, unit in enumerate(cur):
+            equal = equal and (i < len(self.previous)) and (unit == self.previous[i])
+            new_ages.append((self.ages[i] + 1) if (equal and i < len(self.ages)) else 1)
+
+        if is_final:
+            cut = len(cur)
+        else:
+            stable_cut = 0
+            for age in new_ages:
+                if age < self.stable_updates:
+                    break
+                stable_cut += 1
+            cut = min(stable_cut, max(0, len(cur) - self.hold_tokens))
+            # Atomic span boundary protection (e.g., CopyNE multi-char entity copy)
+            for span_start, span_end in protected_spans:
+                if span_start < cut < span_end:
+                    cut = span_start
+            cut = max(cut, old_cut)
+
+        common = lcp_length(cur, self.previous)
+        chunk_revisions = max(0, len(self.previous) - common)
+        self.revisions += chunk_revisions
+
+        if unit_texts is None:
+            texts = [str(u) for u in cur]
+        else:
+            texts = list(unit_texts)
+
+        if cut > old_cut:
+            delta_text = "".join(texts[old_cut:cut])
+            char_start = self.committed_char_len
+            char_end = char_start + len(delta_text)
+            self.committed_char_len = char_end
+            if is_final:
+                self.final_flush_chars += len(delta_text)
+            if self.first_commit_wall_sec is None and delta_text.strip():
+                self.first_commit_wall_sec = wall_done_s
+            self.commits.append(
+                {
+                    "received_s": round(float(received_s), 6),
+                    "wall_commit_s": round(wall_done_s, 6),
+                    "unit_start": old_cut,
+                    "unit_end": cut,
+                    "char_start": char_start,
+                    "char_end": char_end,
+                    "text": delta_text,
+                    "is_final": bool(is_final),
+                }
+            )
+
+        self.committed = cur[:cut]
+        self.previous = cur
+        self.ages = new_ages
+
+        self.chunks.append(
+            {
+                "received_s": round(float(received_s), 6),
+                "compute_s": round(float(compute_s), 6),
+                "wall_done_s": round(wall_done_s, 6),
+                "committed_before": old_cut,
+                "committed_after": cut,
+                "hyp_len": len(cur),
+                "revised_tokens": chunk_revisions,
+                "final_chunk": bool(is_final),
+            }
+        )
+        return self.committed, cut
+
+    def timing_stats(self) -> dict[str, Any]:
+        """Return timing metrics compatible with `summarize_and_save_run`."""
+        tail_delay_ms = max(0.0, (self.stream_clock_sec - self.audio_duration_sec) * 1000.0)
+        algo_delay_ms = self.chunk_ms
+        total_delay_ms = algo_delay_ms + tail_delay_ms
+        ttft_ms = (
+            self.first_commit_wall_sec * 1000.0
+            if self.first_commit_wall_sec is not None
+            else total_delay_ms
+        )
+        return {
+            "proc_sec": round(self.total_compute_sec, 6),
+            "delay_ms": round(total_delay_ms, 3),
+            "algo_delay_ms": round(algo_delay_ms, 3),
+            "compute_tail_delay_ms": round(tail_delay_ms, 3),
+            "first_token_delay_ms": round(ttft_ms, 3),
+            "n_chunks": len(self.chunks),
+            "revised_tokens": self.revisions,
+        }
+
+    def trace_record(self, key: str, prediction: str) -> dict[str, Any]:
+        """Return compact JSON-serializable trace record for Go commit-lag evaluation."""
+        total_chars = self.committed_char_len
+        flush_ratio = (self.final_flush_chars / total_chars) if total_chars > 0 else 0.0
+        return {
+            "key": key,
+            "prediction": prediction,
+            "duration_s": round(self.audio_duration_sec, 6),
+            "chunk_ms": self.chunk_ms,
+            "hold_tokens": self.hold_tokens,
+            "stable_updates": self.stable_updates,
+            "n_chunks": len(self.chunks),
+            "revised_tokens": self.revisions,
+            "final_flush_chars": self.final_flush_chars,
+            "total_committed_chars": total_chars,
+            "final_flush_ratio": round(flush_ratio, 6),
+            "commits": self.commits,
+            "chunks": self.chunks,
+        }
+
+
+def append_trace_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "ab") as f:
+        f.write(orjson.dumps(record))
+        f.write(b"\n")

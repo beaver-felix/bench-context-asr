@@ -74,6 +74,20 @@ bash scripts/setup_envs.sh
     --max-samples 10
 ```
 
+### Generalized Delayed Benchmark (`Stability S=2 + Holdback H=3 @ 2000ms`)
+
+Run [`kaggle_delay_bench.ipynb`](kaggle_delay_bench.ipynb) or invoke `--suite delayed` directly (evaluates both **Algorithmic Commit Lag** and **End-to-End Commit Lag** against shared forced-aligned reference character timestamps in `data_to_upload/aishell_dataset/test-ne.char_timestamps.json`):
+
+```bash
+./bin/bench-asr list-models --suite delayed
+
+./bin/bench-asr run --suite delayed \
+    --model copyne --option w_hotword \
+    --dataset data_to_upload/aishell_dataset/test-ne.json \
+    --wav-root /home/felix/steam/datasets/aishell \
+    --results-root results_delayed
+```
+
 ### Rebuild & Test Go Core
 
 ```bash

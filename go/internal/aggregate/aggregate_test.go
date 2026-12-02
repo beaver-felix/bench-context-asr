@@ -89,3 +89,28 @@ func TestResolveModels(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveModelsDelayedSuite(t *testing.T) {
+	list, err := aggregate.ModelsForSuite("delayed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 9 {
+		t.Fatalf("expected 9 delayed configs, got %d", len(list))
+	}
+	got, err := aggregate.ResolveModelsForSuite("delayed", nil, []string{"qwen3_asr"}, []string{"w_hotword"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []string{"qwen3_asr_1_7b_w_hotword_delayed"}) {
+		t.Fatalf("unexpected delayed match: %v", got)
+	}
+	gotOnline, err := aggregate.ResolveModelsForSuite("delayed", nil, nil, []string{"online"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOnline := []string{"zipformer_online_delayed", "paraformer_online_delayed", "voxtral_mini_4b_delayed"}
+	if !reflect.DeepEqual(gotOnline, wantOnline) {
+		t.Fatalf("unexpected delayed online match: %v != %v", gotOnline, wantOnline)
+	}
+}

@@ -18,11 +18,13 @@ import (
 
 type Config struct {
 	RepoRoot         string
+	Suite            string // "baseline" (default) | "delayed"
 	DatasetPath      string
 	NEVocabPath      string
+	TimestampsPath   string
 	WavRoot          string
 	ResultsRoot      string
-	ModelIDs         []string // empty => all 12
+	ModelIDs         []string // empty => all models in suite
 	SkipInference    bool
 	ContinueOnError  bool
 	MaxSamples       int
@@ -31,7 +33,7 @@ type Config struct {
 	CaseSensitive    bool
 	MinNELen         int
 
-	// Per-model tuning flags
+	// Per-model & delayed-policy tuning flags
 	CopyNECheckpoint  string
 	CopyNEBatchSize   int
 	QwenBatchSize     int
@@ -39,6 +41,8 @@ type Config struct {
 	UseKernels        bool
 	SherpaThreads     int
 	ChunkMs           float64
+	HoldTokens        int
+	StableUpdates     int
 	ParaformerQuant   string
 	DoubaoTier        string
 	DoubaoConcurrency int
@@ -127,7 +131,7 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 		}
 	case "zipformer", "paraformer":
 		args = append(args, "--num-threads", strconv.Itoa(maxInt(cfg.SherpaThreads, 1)))
-		if spec.IsStreaming {
+		if spec.IsStreaming && spec.DelayPolicy == "" {
 			args = append(args, "--chunk-ms", strconv.FormatFloat(cfg.ChunkMs, 'f', -1, 64))
 		}
 		if spec.EnvName == "paraformer" && cfg.ParaformerQuant != "" {
@@ -141,6 +145,26 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 			args = append(args, "--use-kernels")
 		}
 	}
+	if spec.DelayPolicy != "" {
+		chunkMs := cfg.ChunkMs
+		if chunkMs <= 0 {
+			chunkMs = 2000.0
+		}
+		hold := cfg.HoldTokens
+		if hold < 0 {
+			hold = 3
+		}
+		stable := cfg.StableUpdates
+		if stable < 1 {
+			stable = 2
+		}
+		args = append(args,
+			"--delay-policy", spec.DelayPolicy,
+			"--chunk-ms", strconv.FormatFloat(chunkMs, 'f', -1, 64),
+			"--hold-tokens", strconv.Itoa(hold),
+			"--stable-updates", strconv.Itoa(stable),
+		)
+	}
 	return args
 }
 
@@ -151,12 +175,31 @@ func maxInt(a, b int) int {
 	return b
 }
 
+func defaultTimestampsPath(datasetPath, explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return explicit
+	}
+	ext := filepath.Ext(datasetPath)
+	cand := strings.TrimSuffix(datasetPath, ext) + ".char_timestamps.json"
+	if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+		return cand
+	}
+	return ""
+}
+
 // EvaluateRunDir evaluates `<runDir>/pred.asr` in-process in Go and writes `<runDir>/metrics.json`.
 func EvaluateRunDir(datasetPath, neVocabPath, runDir, explicitASR string, opts metrics.EvalOptions) (metrics.EvalResult, error) {
 	asrPath := explicitASR
 	if asrPath == "" {
 		asrPath = filepath.Join(runDir, "pred.asr")
 	}
+	if opts.CommitTracePath == "" {
+		traceCand := filepath.Join(runDir, "commit_trace.jsonl")
+		if st, err := os.Stat(traceCand); err == nil && !st.IsDir() {
+			opts.CommitTracePath = traceCand
+		}
+	}
+	opts.TimestampsPath = defaultTimestampsPath(datasetPath, opts.TimestampsPath)
 	res, err := metrics.EvaluateASRFile(datasetPath, asrPath, neVocabPath, opts)
 	if err != nil {
 		return metrics.EvalResult{}, err
@@ -167,9 +210,18 @@ func EvaluateRunDir(datasetPath, neVocabPath, runDir, explicitASR string, opts m
 	return res, nil
 }
 
-// EvaluateSplitDir evaluates all completed runs under resultsSplitDir and writes summary.md/csv/json.
+// EvaluateSplitDir evaluates all completed baseline runs under resultsSplitDir and writes summary.md/csv/json.
 func EvaluateSplitDir(datasetPath, neVocabPath, resultsSplitDir string, opts metrics.EvalOptions) (aggregate.SummaryArtifacts, error) {
-	for _, spec := range aggregate.BenchmarkModels {
+	return EvaluateSplitDirForSuite("baseline", datasetPath, neVocabPath, resultsSplitDir, opts)
+}
+
+// EvaluateSplitDirForSuite evaluates all completed runs for a suite ("baseline" or "delayed").
+func EvaluateSplitDirForSuite(suite, datasetPath, neVocabPath, resultsSplitDir string, opts metrics.EvalOptions) (aggregate.SummaryArtifacts, error) {
+	catalog, err := aggregate.ModelsForSuite(suite)
+	if err != nil {
+		return aggregate.SummaryArtifacts{}, err
+	}
+	for _, spec := range catalog {
 		rdir := filepath.Join(resultsSplitDir, spec.RunID)
 		predPath := filepath.Join(rdir, "pred.asr")
 		if st, err := os.Stat(predPath); err != nil || st.IsDir() {
@@ -179,27 +231,44 @@ func EvaluateSplitDir(datasetPath, neVocabPath, resultsSplitDir string, opts met
 		if err != nil {
 			return aggregate.SummaryArtifacts{}, fmt.Errorf("evaluate %s: %w", spec.RunID, err)
 		}
-		fmt.Printf("[eval] %s: NE-CER=%.2f%% | U-CER=%.2f%% | NE-Recall=%.2f%%\n",
-			spec.RunID, m.NECER, m.UCER, m.NERecall)
+		if m.Delay != nil && m.Delay.AlgoCommitLagMeanMs != nil && m.Delay.E2ECommitLagMeanMs != nil {
+			fmt.Printf("[eval] %s: NE-CER=%.2f%% | U-CER=%.2f%% | NE-Recall=%.2f%% | Algo-Lag=%.1fms | E2E-Lag=%.1fms\n",
+				spec.RunID, m.NECER, m.UCER, m.NERecall, *m.Delay.AlgoCommitLagMeanMs, *m.Delay.E2ECommitLagMeanMs)
+		} else {
+			fmt.Printf("[eval] %s: NE-CER=%.2f%% | U-CER=%.2f%% | NE-Recall=%.2f%%\n",
+				spec.RunID, m.NECER, m.UCER, m.NERecall)
+		}
 	}
-	arts, err := aggregate.SaveSummaryArtifacts(resultsSplitDir)
+	arts, err := aggregate.SaveSummaryArtifactsForSuite(suite, resultsSplitDir)
 	if err != nil {
 		return aggregate.SummaryArtifacts{}, err
 	}
 	fmt.Print("\n" + aggregate.RenderRequirementMarkdown(arts.Rows))
+	if strings.EqualFold(strings.TrimSpace(suite), "delayed") {
+		fmt.Print("\n" + aggregate.RenderDelayLagMarkdown(arts.Rows))
+	}
 	fmt.Printf("[eval] Saved summary: %s and %s\n", arts.Markdown, arts.CSV)
 	return arts, nil
 }
 
 func RunBenchmark(ctx context.Context, cfg Config) error {
+	suite := strings.TrimSpace(cfg.Suite)
+	if suite == "" {
+		suite = "baseline"
+	}
+	catalog, err := aggregate.ModelsForSuite(suite)
+	if err != nil {
+		return err
+	}
+
 	var selected []aggregate.ModelSpec
 	if len(cfg.ModelIDs) == 0 {
-		selected = aggregate.BenchmarkModels
+		selected = catalog
 	} else {
 		for _, id := range cfg.ModelIDs {
-			spec, ok := aggregate.FindModel(id)
+			spec, ok := aggregate.FindModelInSuite(suite, id)
 			if !ok {
-				return fmt.Errorf("unknown model run_id %q (use `bench-asr list-models`)", id)
+				return fmt.Errorf("unknown model run_id %q for suite %q (use `bench-asr list-models --suite %s`)", id, suite, suite)
 			}
 			selected = append(selected, spec)
 		}
@@ -217,6 +286,7 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 		MinNELen:          maxInt(cfg.MinNELen, 1),
 		ComputeWER:        true,
 		IncludeStrictNoTN: true,
+		TimestampsPath:    cfg.TimestampsPath,
 	}
 
 	type runFailure struct {
@@ -236,8 +306,7 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 				pyArgs := buildPythonRunnerArgs(spec, cfg, runDir)
 				runErr = runInUVEnv(ctx, cfg.RepoRoot, spec.EnvName, pyArgs)
 			case "go_doubao":
-				fmt.Printf("\n[bench] >>> (native-go) doubao %s -> %s\n", spec.Mode, runDir)
-				_, err := doubao.Run(ctx, doubao.RunConfig{
+				dbCfg := doubao.RunConfig{
 					Mode:        spec.Mode,
 					DatasetPath: cfg.DatasetPath,
 					NEVocabPath: cfg.NEVocabPath,
@@ -247,7 +316,20 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 					Concurrency: cfg.DoubaoConcurrency,
 					MaxSamples:  cfg.MaxSamples,
 					NoResume:    cfg.NoResume,
-				})
+				}
+				var err error
+				if spec.DelayPolicy != "" {
+					chunkMs := cfg.ChunkMs
+					if chunkMs <= 0 {
+						chunkMs = 2000.0
+					}
+					fmt.Printf("\n[bench] >>> (native-go) doubao delayed %s (S%d+H%d @ %.0fms) -> %s\n",
+						spec.Mode, cfg.StableUpdates, cfg.HoldTokens, chunkMs, runDir)
+					_, err = doubao.RunDelayed(ctx, dbCfg, chunkMs, cfg.HoldTokens, cfg.StableUpdates)
+				} else {
+					fmt.Printf("\n[bench] >>> (native-go) doubao %s -> %s\n", spec.Mode, runDir)
+					_, err = doubao.Run(ctx, dbCfg)
+				}
 				if errors.Is(err, doubao.ErrMissingAPIKey) {
 					fmt.Printf("[bench] Notice: %s skipped (VOLCENGINE_API_KEY unset); continuing.\n", spec.RunID)
 					skipped = true
@@ -289,7 +371,7 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 		}
 	}
 
-	if _, err := EvaluateSplitDir(cfg.DatasetPath, cfg.NEVocabPath, resultsSplitDir, evalOpts); err != nil {
+	if _, err := EvaluateSplitDirForSuite(suite, cfg.DatasetPath, cfg.NEVocabPath, resultsSplitDir, evalOpts); err != nil {
 		return err
 	}
 
@@ -302,7 +384,7 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 			if err := os.MkdirAll(subDir, 0o755); err != nil {
 				return err
 			}
-			for _, spec := range aggregate.BenchmarkModels {
+			for _, spec := range catalog {
 				srcRun := filepath.Join(resultsSplitDir, spec.RunID)
 				if _, err := os.Stat(filepath.Join(srcRun, "pred.asr")); err != nil {
 					continue
@@ -311,7 +393,7 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 				if err := os.MkdirAll(dstRun, 0o755); err != nil {
 					return err
 				}
-				for _, fname := range []string{"pred.asr", "timing.json"} {
+				for _, fname := range []string{"pred.asr", "timing.json", "commit_trace.jsonl"} {
 					if raw, err := os.ReadFile(filepath.Join(srcRun, fname)); err == nil {
 						if err := os.WriteFile(filepath.Join(dstRun, fname), raw, 0o644); err != nil {
 							return err
@@ -321,7 +403,8 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 			}
 			subOpts := evalOpts
 			subOpts.MinNELen = 2
-			if _, err := EvaluateSplitDir(testNEPath, cfg.NEVocabPath, subDir, subOpts); err != nil {
+			subOpts.TimestampsPath = ""
+			if _, err := EvaluateSplitDirForSuite(suite, testNEPath, cfg.NEVocabPath, subDir, subOpts); err != nil {
 				return err
 			}
 		}

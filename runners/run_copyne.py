@@ -10,10 +10,12 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +37,11 @@ from bench_asr.common import (
     load_jsonl,
     resolve_wav_path,
     summarize_and_save_run,
+)
+from bench_asr.delay_policy import (
+    StabilityHoldbackController,
+    append_trace_jsonl,
+    chunk_endpoints_fbank,
 )
 
 COPYNE_REPO_URL = "https://github.com/zsLin177/CopyNE.git"
@@ -162,23 +169,229 @@ def extract_fbank(wav_path: Path, num_mel_bins: int = 80, dither: float = 0.0) -
     return fbank, duration_sec
 
 
+def render_token(wid: int, id_to_char: dict[int, str], eos_id: int) -> str:
+    if wid == eos_id:
+        return ""
+    sym = id_to_char.get(wid, "<unk>")
+    if sym == "<unk>":
+        return "淦"
+    if sym in ("<blank>", "<sos/eos>"):
+        return ""
+    if sym in ("▁", "_"):
+        return " "
+    for b in SPECIAL_BRACKETS:
+        sym = sym.replace(b, "")
+    return sym
+
+
 def decode_ids_to_text(token_ids: list[int], id_to_char: dict[int, str], eos_id: int) -> str:
     chars: list[str] = []
     for wid in token_ids:
         if wid == eos_id:
             break
-        sym = id_to_char.get(wid, "<unk>")
-        if sym == "<unk>":
-            # Exact CopyNE convention (asr.py line 1588) so <unk> counts as substitution error.
-            chars.append("淦")
-        elif sym in ("<blank>", "<sos/eos>"):
-            continue
-        else:
-            chars.append(sym)
-    text = "".join(chars)
-    for b in SPECIAL_BRACKETS:
-        text = text.replace(b, "")
-    return text
+        chars.append(render_token(wid, id_to_char, eos_id))
+    return "".join(chars)
+
+
+def _trim_ids(raw_ids: list[int], eos_id: int) -> list[int]:
+    out: list[int] = []
+    for x in raw_ids:
+        xi = int(x)
+        if xi == eos_id or xi == -1:
+            break
+        out.append(xi)
+    return out
+
+
+@contextlib.contextmanager
+def _prefix_forced_hooks(
+    model: Any,
+    encoder_out: torch.Tensor,
+    encoder_mask: torch.Tensor,
+    committed_ids: list[int],
+    context_tensor: torch.Tensor,
+    use_copy: bool,
+    collector: dict[str, Any],
+):
+    """Reversible runtime hooks enforcing an immutable committed prefix during CopyNE beam search."""
+    dec = model.decoder
+    old_encoder = model._forward_encoder
+    old_step = dec.forward_one_step
+    old_build = model.batch_build_hyps
+    context_lengths = (
+        context_tensor.ne(-1).sum(-1).detach().cpu().tolist()
+        if (use_copy and context_tensor.numel() > 0)
+        else []
+    )
+    beam_spans: list[list[tuple[int, int]]] | None = None
+    beam_scores: list[float] | None = None
+    step_logp_ref: list[torch.Tensor | None] = [None]
+
+    def cached_encoder(self, *args, **kwargs):
+        return encoder_out, encoder_mask
+
+    def forced_step(self, memory, memory_mask, tgt, tgt_mask, cache=None, context=None, **kwargs):
+        step_idx = tgt.shape[1] - 1
+        logp, new_cache = old_step(memory, memory_mask, tgt, tgt_mask, cache, context, **kwargs)
+        if step_idx < len(committed_ids):
+            logp = torch.full_like(logp, -float("inf"))
+            logp[:, committed_ids[step_idx]] = 0.0
+        step_logp_ref[0] = logp
+        return logp, new_cache
+
+    def tracked_build(self, best_k_pred, best_hyps_index, real_hyps, real_len, step, ctx_tensor, n_c):
+        nonlocal beam_spans, beam_scores
+        count = real_hyps.shape[0]
+        if beam_spans is None:
+            beam_spans = [[] for _ in range(count)]
+        if beam_scores is None:
+            beam_scores = [0.0] + [-float("inf")] * (count - 1)
+        last_tokens = real_hyps.gather(1, (real_len - 1).unsqueeze(1)).squeeze(1)
+        ancestors, choices, lens, lasts = (
+            torch.stack((best_hyps_index, best_k_pred, real_len, last_tokens)).detach().cpu().tolist()
+        )
+        lp = step_logp_ref[0]
+        chosen_costs = (
+            lp[best_hyps_index, best_k_pred].detach().float().cpu().tolist()
+            if lp is not None
+            else [0.0] * count
+        )
+        new_spans: list[list[tuple[int, int]]] = []
+        new_scores: list[float] = []
+        for parent, choice, cost_val in zip(ancestors, choices, chosen_costs):
+            spans = beam_spans[parent]
+            expand = lens[parent] == step
+            finished = lasts[parent] == model.eos and lens[parent] > 1
+            new_scores.append(beam_scores[parent] + (0.0 if (not expand or finished) else cost_val))
+            if expand and not finished and step - 1 >= len(committed_ids) and choice >= n_c:
+                copy_idx = choice - n_c
+                if 0 <= copy_idx < len(context_lengths):
+                    spans = spans + [(step - 1, step - 1 + context_lengths[copy_idx])]
+            new_spans.append(spans)
+        beam_spans = new_spans
+        beam_scores = new_scores
+        res = old_build(best_k_pred, best_hyps_index, real_hyps, real_len, step, ctx_tensor, n_c)
+        collector["beam_spans"] = beam_spans
+        collector["beam_scores"] = beam_scores
+        return res
+
+    try:
+        model._forward_encoder = types.MethodType(cached_encoder, model)
+        dec.forward_one_step = types.MethodType(forced_step, dec)
+        if use_copy:
+            model.batch_build_hyps = types.MethodType(tracked_build, model)
+        yield
+    finally:
+        model._forward_encoder = old_encoder
+        dec.forward_one_step = old_step
+        model.batch_build_hyps = old_build
+
+
+def infer_copyne_delayed(
+    model: Any,
+    wav_path: Path,
+    num_mel_bins: int,
+    dither: float,
+    mode: str,
+    beam_size: int,
+    copy_threshold: float,
+    context_repr: torch.Tensor,
+    context_tensor: torch.Tensor,
+    id_to_char: dict[int, str],
+    eos_id: int,
+    device: torch.device,
+    chunk_ms: float,
+    hold_tokens: int,
+    stable_updates: int,
+) -> tuple[str, float, dict[str, Any], dict[str, Any]]:
+    """Run growing-prefix Stability + Holdback delayed decoding on one utterance."""
+    t_feat0 = time.perf_counter()
+    fbank, duration_sec = extract_fbank(wav_path, num_mel_bins=num_mel_bins, dither=dither)
+    feat_sec = time.perf_counter() - t_feat0
+
+    total_frames = int(fbank.shape[0])
+    endpoints = chunk_endpoints_fbank(total_frames, frame_shift_ms=10.0, frame_length_ms=25.0, chunk_ms=chunk_ms)
+    ctrl = StabilityHoldbackController(
+        audio_duration_sec=duration_sec,
+        hold_tokens=hold_tokens,
+        stable_updates=stable_updates,
+        chunk_ms=chunk_ms,
+    )
+    use_copy = mode == "w_hotword"
+
+    for idx, end_frame in enumerate(endpoints):
+        is_final = end_frame == total_frames
+        received_s = duration_sec if is_final else ((end_frame - 1) * 10.0 + 25.0) / 1000.0
+        prefix_feat = fbank[:end_frame]
+        speech = prefix_feat.unsqueeze(0).to(device)
+        lengths = torch.tensor([end_frame], dtype=torch.int32, device=device)
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            enc_out, enc_mask = model._forward_encoder(
+                speech,
+                lengths,
+                decoding_chunk_size=-1,
+                num_decoding_left_chunks=-1,
+                simulate_streaming=False,
+            )
+            committed_ids = [int(x) for x in ctrl.committed]
+            collector: dict[str, Any] = {}
+            if len(committed_ids) >= enc_out.size(1):
+                hyp_ids = list(committed_ids)
+                copy_spans: list[tuple[int, int]] = []
+            else:
+                with _prefix_forced_hooks(
+                    model, enc_out, enc_mask, committed_ids, context_tensor, use_copy, collector
+                ):
+                    dummy_speech = enc_out.new_zeros((1, 1, 1))
+                    dummy_len = torch.ones(1, dtype=torch.int32, device=device)
+                    if use_copy:
+                        hyps, _ = model.copy_recognize(
+                            dummy_speech,
+                            dummy_len,
+                            beam_size=beam_size,
+                            context=context_repr,
+                            context_tensor=context_tensor,
+                            copy_threshold=copy_threshold,
+                        )
+                    else:
+                        hyps, _ = model.recognize(
+                            dummy_speech,
+                            dummy_len,
+                            beam_size=beam_size,
+                            context=context_repr,
+                            context_tensor=context_tensor,
+                        )
+                hyp_ids = _trim_ids(hyps[0].tolist(), eos_id)
+                if hyp_ids[: len(committed_ids)] != committed_ids:
+                    hyp_ids = committed_ids + hyp_ids[len(committed_ids) :]
+                scores = collector.get("beam_scores") or []
+                spans_list = collector.get("beam_spans") or []
+                if scores and spans_list:
+                    best_b = max(range(len(scores)), key=scores.__getitem__)
+                    copy_spans = spans_list[best_b]
+                else:
+                    copy_spans = []
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        compute_s = (time.perf_counter() - t0) + (feat_sec if idx == 0 else 0.0)
+
+        unit_texts = [render_token(wid, id_to_char, eos_id) for wid in hyp_ids]
+        ctrl.update(
+            current_units=hyp_ids,
+            received_s=received_s,
+            compute_s=compute_s,
+            is_final=is_final,
+            unit_texts=unit_texts,
+            protected_spans=copy_spans,
+        )
+
+    final_ids = [int(x) for x in ctrl.committed]
+    final_text = decode_ids_to_text(final_ids, id_to_char, eos_id)
+    return final_text, duration_sec, ctrl.timing_stats(), ctrl.trace_record("", final_text)
 
 
 def main() -> None:
@@ -197,6 +410,10 @@ def main() -> None:
     parser.add_argument("--beam-size", type=int, default=10)
     parser.add_argument("--copy-threshold", type=float, default=0.9)
     parser.add_argument("--batch-size", type=int, default=1, help="Batch size (1 = exact per-utt latency; >1 faster)")
+    parser.add_argument("--delay-policy", choices=["none", "stability_holdback"], default="none")
+    parser.add_argument("--chunk-ms", type=float, default=2000.0, help="Chunk cadence in ms when --delay-policy != none")
+    parser.add_argument("--hold-tokens", type=int, default=3, help="Trailing holdback H for stability_holdback")
+    parser.add_argument("--stable-updates", type=int, default=2, help="Consecutive stable updates S for stability_holdback")
     parser.add_argument("--dither", type=float, default=0.0, help="Fbank dither (0.0 = deterministic)")
     parser.add_argument("--seed", type=int, default=777)
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
@@ -274,8 +491,12 @@ def main() -> None:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_jsonl = args.out_dir / "utterance_timings.jsonl"
-    if args.no_resume and ckpt_jsonl.is_file():
-        ckpt_jsonl.unlink()
+    trace_jsonl = args.out_dir / "commit_trace.jsonl"
+    if args.no_resume:
+        if ckpt_jsonl.is_file():
+            ckpt_jsonl.unlink()
+        if trace_jsonl.is_file():
+            trace_jsonl.unlink()
     done_records = load_checkpoint_jsonl(ckpt_jsonl)
     pending = [it for it in items if str(it["key"]) not in done_records]
 
@@ -299,85 +520,130 @@ def main() -> None:
         torch.cuda.synchronize()
 
     bs = max(1, args.batch_size)
-    pbar = tqdm(range(0, len(pending), bs), desc=f"CopyNE ({args.mode})", unit="batch")
-    for start_idx in pbar:
-        batch_items = pending[start_idx : start_idx + bs]
-        fbanks: list[torch.Tensor] = []
-        durations: list[float] = []
-        keys: list[str] = []
-
-        t_feat0 = time.perf_counter()
-        for it in batch_items:
+    if args.delay_policy != "none":
+        pbar = tqdm(pending, desc=f"CopyNE ({args.mode}, {args.delay_policy})", unit="utt")
+        for it in pbar:
+            key = str(it["key"])
             wav_path = resolve_wav_path(it["wav"], args.wav_root)
             if not wav_path.is_file():
                 raise FileNotFoundError(f"Audio file not found: {wav_path}")
-            fb, dur = extract_fbank(wav_path, num_mel_bins=num_mel_bins, dither=args.dither)
-            fbanks.append(fb)
-            durations.append(dur)
-            keys.append(str(it["key"]))
-
-        audio_feat = supar_pad(fbanks).to(device)
-        feat_lens = torch.tensor([f.size(0) for f in fbanks], dtype=torch.int32, device=device)
-
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        t_dec0 = time.perf_counter()
-        with torch.no_grad():
-            if args.mode == "w_hotword":
-                hyps, _ = model.copy_recognize(
-                    audio_feat,
-                    feat_lens,
-                    beam_size=args.beam_size,
-                    context=context_repr,
-                    context_tensor=context_tensor,
-                    copy_threshold=args.copy_threshold,
-                )
-            else:
-                hyps, _ = model.recognize(
-                    audio_feat,
-                    feat_lens,
-                    beam_size=args.beam_size,
-                    context=context_repr,
-                    context_tensor=context_tensor,
-                )
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        t_end = time.perf_counter()
-
-        # Total inference time includes fbank feature extraction + neural decode.
-        total_batch_sec = t_end - t_feat0
-        decode_batch_sec = t_end - t_dec0
-        per_utt_proc = total_batch_sec / len(batch_items)
-        # End-of-utterance delay: full batch wall time if batch_size==1, amortized otherwise.
-        per_utt_delay_ms = per_utt_proc * 1000.0
-
-        hyps_list = [h.tolist() for h in hyps]
-        for key, dur, hyp_ids in zip(keys, durations, hyps_list):
-            text = decode_ids_to_text(hyp_ids, id_to_char, eos_id)
+            text, dur, stats, trace = infer_copyne_delayed(
+                model=model,
+                wav_path=wav_path,
+                num_mel_bins=num_mel_bins,
+                dither=args.dither,
+                mode=args.mode,
+                beam_size=args.beam_size,
+                copy_threshold=args.copy_threshold,
+                context_repr=context_repr,
+                context_tensor=context_tensor,
+                id_to_char=id_to_char,
+                eos_id=eos_id,
+                device=device,
+                chunk_ms=args.chunk_ms,
+                hold_tokens=args.hold_tokens,
+                stable_updates=args.stable_updates,
+            )
+            trace["key"] = key
             rec = {
                 "key": key,
                 "text": text,
                 "audio_sec": round(dur, 6),
-                "proc_sec": round(per_utt_proc, 6),
-                "decode_sec": round(decode_batch_sec / len(batch_items), 6),
-                "delay_ms": round(per_utt_delay_ms, 3),
-                "algo_delay_ms": 0.0,
-                "compute_tail_delay_ms": round(per_utt_delay_ms, 3),
-                "first_token_delay_ms": round(per_utt_delay_ms, 3),
+                **stats,
             }
             append_checkpoint_jsonl(ckpt_jsonl, rec)
+            append_trace_jsonl(trace_jsonl, trace)
             done_records[key] = rec
+    else:
+        pbar = tqdm(range(0, len(pending), bs), desc=f"CopyNE ({args.mode})", unit="batch")
+        for start_idx in pbar:
+            batch_items = pending[start_idx : start_idx + bs]
+            fbanks: list[torch.Tensor] = []
+            durations: list[float] = []
+            keys: list[str] = []
 
+            t_feat0 = time.perf_counter()
+            for it in batch_items:
+                wav_path = resolve_wav_path(it["wav"], args.wav_root)
+                if not wav_path.is_file():
+                    raise FileNotFoundError(f"Audio file not found: {wav_path}")
+                fb, dur = extract_fbank(wav_path, num_mel_bins=num_mel_bins, dither=args.dither)
+                fbanks.append(fb)
+                durations.append(dur)
+                keys.append(str(it["key"]))
+
+            audio_feat = supar_pad(fbanks).to(device)
+            feat_lens = torch.tensor([f.size(0) for f in fbanks], dtype=torch.int32, device=device)
+
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            t_dec0 = time.perf_counter()
+            with torch.no_grad():
+                if args.mode == "w_hotword":
+                    hyps, _ = model.copy_recognize(
+                        audio_feat,
+                        feat_lens,
+                        beam_size=args.beam_size,
+                        context=context_repr,
+                        context_tensor=context_tensor,
+                        copy_threshold=args.copy_threshold,
+                    )
+                else:
+                    hyps, _ = model.recognize(
+                        audio_feat,
+                        feat_lens,
+                        beam_size=args.beam_size,
+                        context=context_repr,
+                        context_tensor=context_tensor,
+                    )
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            t_end = time.perf_counter()
+
+            # Total inference time includes fbank feature extraction + neural decode.
+            total_batch_sec = t_end - t_feat0
+            decode_batch_sec = t_end - t_dec0
+            per_utt_proc = total_batch_sec / len(batch_items)
+            # End-of-utterance delay: full batch wall time if batch_size==1, amortized otherwise.
+            per_utt_delay_ms = per_utt_proc * 1000.0
+
+            hyps_list = [h.tolist() for h in hyps]
+            for key, dur, hyp_ids in zip(keys, durations, hyps_list):
+                text = decode_ids_to_text(hyp_ids, id_to_char, eos_id)
+                rec = {
+                    "key": key,
+                    "text": text,
+                    "audio_sec": round(dur, 6),
+                    "proc_sec": round(per_utt_proc, 6),
+                    "decode_sec": round(decode_batch_sec / len(batch_items), 6),
+                    "delay_ms": round(per_utt_delay_ms, 3),
+                    "algo_delay_ms": 0.0,
+                    "compute_tail_delay_ms": round(per_utt_delay_ms, 3),
+                    "first_token_delay_ms": round(per_utt_delay_ms, 3),
+                }
+                append_checkpoint_jsonl(ckpt_jsonl, rec)
+                done_records[key] = rec
+
+    model_label = f"CopyNE (pre-trained {'w/' if args.mode == 'w_hotword' else 'w/o'} hotword)"
+    if args.delay_policy != "none":
+        model_label = (
+            f"CopyNE ({'w/' if args.mode == 'w_hotword' else 'w/o'} hotword, "
+            f"S{args.stable_updates}+H{args.hold_tokens} @ {int(args.chunk_ms)}ms)"
+        )
     run_meta: dict[str, Any] = {
-        "model": f"CopyNE (pre-trained {'w/' if args.mode == 'w_hotword' else 'w/o'} hotword)",
+        "model": model_label,
         "mode": args.mode,
+        "delay_policy": args.delay_policy,
+        "chunk_ms": args.chunk_ms if args.delay_policy != "none" else None,
+        "hold_tokens": args.hold_tokens if args.delay_policy != "none" else None,
+        "stable_updates": args.stable_updates if args.delay_policy != "none" else None,
         "checkpoint": str(ckpt_path),
         "config": str(config_path),
         "char_dict": str(char_dict_path),
         "n_hotwords": n_hotwords,
         "beam_size": args.beam_size,
         "copy_threshold": args.copy_threshold if args.mode == "w_hotword" else None,
-        "batch_size": bs,
+        "batch_size": 1 if args.delay_policy != "none" else bs,
         "device": str(device),
     }
     timing = summarize_and_save_run(args.out_dir, run_meta, items, done_records)

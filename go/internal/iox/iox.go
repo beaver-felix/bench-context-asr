@@ -82,6 +82,40 @@ type TimingSummary struct {
 	Extra              map[string]any `json:"extra,omitempty"`
 }
 
+// CommitEvent records one monotonic prefix commit emitted at a streaming chunk boundary.
+type CommitEvent struct {
+	ReceivedS   float64 `json:"received_s"`
+	WallCommitS float64 `json:"wall_commit_s"`
+	UnitStart   int     `json:"unit_start,omitempty"`
+	UnitEnd     int     `json:"unit_end,omitempty"`
+	CharStart   int     `json:"char_start"`
+	CharEnd     int     `json:"char_end"`
+	Text        string  `json:"text"`
+	IsFinal     bool    `json:"is_final"`
+}
+
+// CommitTrace matches one JSONL row in commit_trace.jsonl emitted by delayed runners.
+type CommitTrace struct {
+	Key                 string        `json:"key"`
+	Prediction          string        `json:"prediction"`
+	DurationS           float64       `json:"duration_s"`
+	ChunkMs             float64       `json:"chunk_ms"`
+	HoldTokens          int           `json:"hold_tokens"`
+	StableUpdates       int           `json:"stable_updates"`
+	NChunks             int           `json:"n_chunks"`
+	RevisedTokens       int           `json:"revised_tokens"`
+	FinalFlushChars     int           `json:"final_flush_chars"`
+	TotalCommittedChars int           `json:"total_committed_chars"`
+	Commits             []CommitEvent `json:"commits"`
+}
+
+// CharTimestampEntry stores shared CTC forced-aligned end timestamps for one reference utterance.
+type CharTimestampEntry struct {
+	RefNorm   string    `json:"ref_norm"`
+	DurationS float64   `json:"duration_s"`
+	CharEndS  []float64 `json:"char_end_s"`
+}
+
 func LoadDatasetJSONL(path string) ([]DatasetItem, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -402,6 +436,74 @@ func AppendCheckpointJSONL(path string, rec UtteranceRecord) error {
 	b = append(b, '\n')
 	_, err = f.Write(b)
 	return err
+}
+
+func LoadCommitTraceJSONL(path string) (map[string]CommitTrace, error) {
+	out := make(map[string]CommitTrace)
+	if strings.TrimSpace(path) == "" {
+		return out, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var tr CommitTrace
+		if err := json.Unmarshal(line, &tr); err != nil {
+			return nil, fmt.Errorf("parse commit trace %s: %w", path, err)
+		}
+		if tr.Key != "" {
+			out[tr.Key] = tr
+		}
+	}
+	return out, sc.Err()
+}
+
+func AppendCommitTraceJSONL(path string, tr CommitTrace) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, err := json.Marshal(tr)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	_, err = f.Write(b)
+	return err
+}
+
+func LoadCharTimestamps(path string) (map[string]CharTimestampEntry, error) {
+	out := make(map[string]CharTimestampEntry)
+	if strings.TrimSpace(path) == "" {
+		return out, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("parse char timestamps %s: %w", path, err)
+	}
+	return out, nil
 }
 
 func RoundTo(v float64, decimals int) float64 {
