@@ -36,6 +36,7 @@ type Config struct {
 	CopyNEBatchSize   int
 	QwenBatchSize     int
 	VoxtralBatchSize  int
+	UseKernels        bool
 	SherpaThreads     int
 	ChunkMs           float64
 	ParaformerQuant   string
@@ -121,6 +122,9 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 		args = append(args, "--batch-size", strconv.Itoa(maxInt(cfg.CopyNEBatchSize, 1)))
 	case "qwen3_asr":
 		args = append(args, "--batch-size", strconv.Itoa(maxInt(cfg.QwenBatchSize, 1)))
+		if cfg.UseKernels {
+			args = append(args, "--use-kernels")
+		}
 	case "zipformer", "paraformer":
 		args = append(args, "--num-threads", strconv.Itoa(maxInt(cfg.SherpaThreads, 1)))
 		if spec.IsStreaming {
@@ -132,6 +136,9 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 	case "voxtral":
 		if !spec.IsStreaming {
 			args = append(args, "--batch-size", strconv.Itoa(maxInt(cfg.VoxtralBatchSize, 1)))
+		}
+		if cfg.UseKernels {
+			args = append(args, "--use-kernels")
 		}
 	}
 	return args

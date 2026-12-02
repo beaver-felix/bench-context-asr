@@ -85,6 +85,7 @@ dependencies = [
     { name = "mistral-common", extra = ["audio"] },
     { name = "numpy" },
     { name = "orjson" },
+    { name = "setuptools" },
     { name = "soundfile" },
     { name = "soxr" },
     { name = "torch" },
@@ -100,6 +101,7 @@ requires-dist = [
     { name = "mistral-common", extras = ["audio"], specifier = ">=1.9.0" },
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "orjson", specifier = ">=3.10.0" },
+    { name = "setuptools", specifier = ">=70.0.0" },
     { name = "soundfile", specifier = ">=0.12.1" },
     { name = "soxr", specifier = ">=0.5.0" },
     { name = "torch", specifier = ">=2.5.1,<2.8.0", index = "https://download.pytorch.org/whl/cu124" },
@@ -794,9 +796,6 @@ wheels = [
 name = "nvidia-cufft-cu12"
 version = "11.2.1.3"
 source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "nvidia-nvjitlink-cu12" },
-]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/27/94/3266821f65b92b3138631e9c8e7fe1fb513804ac934485a8d05776e1dd43/nvidia_cufft_cu12-11.2.1.3-py3-none-manylinux2014_x86_64.whl", hash = "sha256:f083fc24912aa410be21fa16d157fed2055dab1cc4b6934a0e03cba69eb242b9", size = 211459117, upload-time = "2024-04-03T20:57:40.402Z" },
 ]

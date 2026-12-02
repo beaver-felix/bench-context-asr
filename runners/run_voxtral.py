@@ -189,17 +189,19 @@ def main() -> None:
     parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID)
     parser.add_argument("--batch-size", type=int, default=1, help="Batch size for offline mode (online is always 1)")
     parser.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
+    parser.add_argument("--use-kernels", action="store_true", help="Enable Transformers Hub kernels (default: disabled for reproducibility)")
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
 
     dtype = select_dtype(args.dtype)
-    print(f"[voxtral] Loading {args.model_id} (dtype={dtype}, mode={args.mode}) ...")
+    print(f"[voxtral] Loading {args.model_id} (dtype={dtype}, mode={args.mode}, use_kernels={args.use_kernels}) ...")
     processor = AutoProcessor.from_pretrained(args.model_id)
     model = VoxtralRealtimeForConditionalGeneration.from_pretrained(
         args.model_id,
         dtype=dtype,
         device_map="auto",
+        use_kernels=args.use_kernels,
     )
     model.eval()
 

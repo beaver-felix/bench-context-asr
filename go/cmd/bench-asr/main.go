@@ -102,6 +102,7 @@ func main() {
 		copyneBS := fs.Int("copyne-batch-size", 1, "CopyNE batch size")
 		qwenBS := fs.Int("qwen-batch-size", 1, "Qwen3-ASR batch size")
 		voxtralBS := fs.Int("voxtral-batch-size", 1, "Voxtral offline batch size")
+		useKernels := fs.Bool("use-kernels", false, "Enable Transformers Hub kernels for Qwen3-ASR / Voxtral")
 		sherpaThreads := fs.Int("sherpa-threads", 4, "sherpa-onnx CPU threads")
 		chunkMs := fs.Float64("chunk-ms", 160.0, "Online streaming chunk size (ms)")
 		paraQuant := fs.String("paraformer-quant", "fp32", "Paraformer ONNX precision: fp32 | int8")
@@ -132,6 +133,7 @@ func main() {
 			CopyNEBatchSize:   *copyneBS,
 			QwenBatchSize:     *qwenBS,
 			VoxtralBatchSize:  *voxtralBS,
+			UseKernels:        *useKernels,
 			SherpaThreads:     *sherpaThreads,
 			ChunkMs:           *chunkMs,
 			ParaformerQuant:   *paraQuant,
