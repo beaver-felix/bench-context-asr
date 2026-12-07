@@ -21,7 +21,6 @@ from typing import Any
 
 import numpy as np
 import sherpa_onnx
-from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
@@ -32,6 +31,7 @@ from bench_asr.common import (
     StreamingDelayTracker,
     append_checkpoint_jsonl,
     deadline_reached,
+    iter_progress,
     load_checkpoint_jsonl,
     load_jsonl,
     read_audio_float32_16k,
@@ -282,7 +282,7 @@ def main() -> None:
 
     desc = f"Paraformer ({args.mode}, {args.delay_policy})" if args.delay_policy != "none" else f"Paraformer ({args.mode})"
     stopped_early = False
-    pbar = tqdm(pending, desc=desc, unit="utt")
+    pbar = iter_progress(pending, desc=desc, unit="utt")
     for it in pbar:
         if deadline_reached(deadline_epoch):
             stopped_early = True

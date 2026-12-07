@@ -38,6 +38,59 @@ def deadline_reached(deadline_epoch: float | None, safety_margin_sec: float = 0.
     return time.time() >= (deadline_epoch - safety_margin_sec)
 
 
+def iter_progress(
+    items: Any,
+    desc: str,
+    unit: str = "utt",
+    interval_sec: float | None = None,
+) -> Iterable[Any]:
+    """Yield items while logging clean newline-only progress at most once per `interval_sec` (default 60s).
+
+    Avoids carriage-return (`\\r`) tqdm spam that bloats Kaggle notebook log JSON to gigabytes.
+    Override cadence via `BENCH_PROGRESS_INTERVAL_SEC` env var.
+    """
+    if interval_sec is None:
+        raw = os.environ.get("BENCH_PROGRESS_INTERVAL_SEC", "").strip()
+        interval_sec = float(raw) if raw else 60.0
+    interval_sec = max(1.0, float(interval_sec))
+
+    total = len(items) if hasattr(items, "__len__") else None
+    t_start = time.monotonic()
+    t_last = t_start
+    count = 0
+
+    for item in items:
+        yield item
+        count += 1
+        now = time.monotonic()
+        if (now - t_last) >= interval_sec:
+            elapsed = max(1e-6, now - t_start)
+            rate = count / elapsed
+            if total:
+                pct = (count * 100.0) / total
+                eta_min = max(0.0, (total - count) / max(rate, 1e-9)) / 60.0
+                print(
+                    f"[progress] {desc}: {count}/{total} ({pct:.1f}%) | "
+                    f"{rate:.2f} {unit}/s | elapsed {elapsed/60.0:.1f}m | ETA {eta_min:.1f}m",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[progress] {desc}: {count} {unit} | {rate:.2f} {unit}/s | elapsed {elapsed/60.0:.1f}m",
+                    flush=True,
+                )
+            t_last = now
+
+    if count > 0 and (time.monotonic() - t_last) > 0.0:
+        elapsed = max(1e-6, time.monotonic() - t_start)
+        rate = count / elapsed
+        tot_str = f"{count}/{total} (100.0%)" if total else f"{count} {unit}"
+        print(
+            f"[progress] {desc}: {tot_str} | {rate:.2f} {unit}/s | elapsed {elapsed/60.0:.1f}m",
+            flush=True,
+        )
+
+
 def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     with open(path, "rb") as f:

@@ -10,6 +10,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
+export UV_NO_PROGRESS="${UV_NO_PROGRESS:-1}"
 
 if [ ! -x "$ROOT_DIR/bin/bench-asr" ]; then
     if command -v go >/dev/null 2>&1; then
@@ -21,7 +22,7 @@ fi
 
 if ! command -v uv >/dev/null 2>&1; then
     echo "[setup_envs] Installing uv..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_PRINT_QUIET=1 sh >/dev/null 2>&1
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
@@ -39,7 +40,7 @@ for env_name in "${TARGETS[@]}"; do
         exit 1
     fi
     echo "[setup_envs] Syncing uv environment: $env_name"
-    uv sync --project "$env_dir"
+    uv sync --quiet --no-progress --project "$env_dir"
 done
 
 echo "[setup_envs] Done: ${TARGETS[*]}"

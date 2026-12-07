@@ -27,7 +27,6 @@ import torch
 import torch.nn.functional as F
 import torchaudio as ta
 import yaml
-from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
@@ -37,6 +36,7 @@ from bench_asr.common import (
     DEADLINE_EXIT_CODE,
     append_checkpoint_jsonl,
     deadline_reached,
+    iter_progress,
     load_checkpoint_jsonl,
     load_jsonl,
     resolve_deadline_epoch,
@@ -61,7 +61,7 @@ def ensure_copyne_repo(copyne_dir: Path) -> Path:
     copyne_dir.parent.mkdir(parents=True, exist_ok=True)
     print(f"[copyne] Cloning official CopyNE repo into {copyne_dir} ...")
     subprocess.run(
-        ["git", "clone", "--depth", "1", COPYNE_REPO_URL, str(copyne_dir)],
+        ["git", "clone", "--quiet", "--depth", "1", COPYNE_REPO_URL, str(copyne_dir)],
         check=True,
     )
     return copyne_dir
@@ -89,7 +89,7 @@ def ensure_copyne_checkpoint(weights_dir: Path, explicit_checkpoint: Path | None
     gdown.download_folder(
         url=COPYNE_GDRIVE_FOLDER,
         output=str(weights_dir),
-        quiet=False,
+        quiet=True,
         use_cookies=False,
     )
 
@@ -699,7 +699,7 @@ def main() -> None:
     bs = max(1, args.batch_size)
     stopped_early = False
     if args.delay_policy != "none":
-        pbar = tqdm(pending, desc=f"CopyNE ({args.mode}, {args.delay_policy})", unit="utt")
+        pbar = iter_progress(pending, desc=f"CopyNE ({args.mode}, {args.delay_policy}, {int(args.chunk_ms)}ms)", unit="utt")
         for it in pbar:
             if deadline_reached(deadline_epoch):
                 stopped_early = True
@@ -743,7 +743,8 @@ def main() -> None:
             append_trace_jsonl(trace_jsonl, trace)
             done_records[key] = rec
     else:
-        pbar = tqdm(range(0, len(pending), bs), desc=f"CopyNE ({args.mode})", unit="batch")
+        batch_starts = range(0, len(pending), bs)
+        pbar = iter_progress(batch_starts, desc=f"CopyNE ({args.mode}, full)", unit="batch")
         for start_idx in pbar:
             if deadline_reached(deadline_epoch):
                 stopped_early = True

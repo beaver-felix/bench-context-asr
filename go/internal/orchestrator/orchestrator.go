@@ -59,7 +59,7 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 		return fmt.Errorf("missing uv project for env %q: %w", envName, err)
 	}
 
-	args := append([]string{"run", "--project", envDir, "python"}, pythonArgs...)
+	args := append([]string{"run", "--quiet", "--no-progress", "--project", envDir, "python"}, pythonArgs...)
 	cmd := exec.CommandContext(ctx, "uv", args...)
 	cmd.Dir = repoRoot
 	cmd.Stdout = os.Stdout
@@ -70,6 +70,8 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 	hasLinkMode := false
 	hasPythonPath := false
 	hasUnbuffered := false
+	hasNoProgress := false
+	hasTqdmDisable := false
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "VIRTUAL_ENV=") {
 			continue
@@ -79,6 +81,12 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 		}
 		if strings.HasPrefix(kv, "PYTHONUNBUFFERED=") {
 			hasUnbuffered = true
+		}
+		if strings.HasPrefix(kv, "UV_NO_PROGRESS=") {
+			hasNoProgress = true
+		}
+		if strings.HasPrefix(kv, "TQDM_DISABLE=") {
+			hasTqdmDisable = true
 		}
 		if strings.HasPrefix(kv, "PYTHONPATH=") {
 			hasPythonPath = true
@@ -100,9 +108,15 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 	if !hasUnbuffered {
 		cleanEnv = append(cleanEnv, "PYTHONUNBUFFERED=1")
 	}
+	if !hasNoProgress {
+		cleanEnv = append(cleanEnv, "UV_NO_PROGRESS=1")
+	}
+	if !hasTqdmDisable {
+		cleanEnv = append(cleanEnv, "TQDM_DISABLE=1")
+	}
 	cmd.Env = cleanEnv
 
-	fmt.Printf("\n[bench] >>> (%s) uv %s\n", envName, strings.Join(args, " "))
+	fmt.Printf("\n[bench] >>> (%s) %s\n", envName, filepath.Base(pythonArgs[0]))
 	return cmd.Run()
 }
 

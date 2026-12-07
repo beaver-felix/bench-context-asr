@@ -28,7 +28,6 @@ import soundfile as sf
 import torch
 import torchaudio as ta
 import yaml
-from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
@@ -36,7 +35,7 @@ if str(ROOT / "src") not in sys.path:
 if str(ROOT / "runners") not in sys.path:
     sys.path.insert(0, str(ROOT / "runners"))
 
-from bench_asr.common import load_jsonl, resolve_wav_path
+from bench_asr.common import iter_progress, load_jsonl, resolve_wav_path
 from run_copyne import (
     ensure_copyne_checkpoint,
     ensure_copyne_repo,
@@ -196,7 +195,7 @@ def main() -> None:
     env_cache = os.environ.get("COPYNE_FBANK_CACHE_DIR", "").strip()
     fbank_cache_dir = Path(env_cache) if env_cache else None
 
-    for it in tqdm(items, desc="CTC forced alignment", unit="utt"):
+    for it in iter_progress(items, desc="CTC forced alignment", unit="utt"):
         key = str(it["key"])
         ref_norm = norm_ref_chars(it["txt"])
         # Look up exact or lowercase symbol in CopyNE vocab (some Latin chars may be lowercase)
