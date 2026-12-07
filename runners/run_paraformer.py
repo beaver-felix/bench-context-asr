@@ -36,6 +36,7 @@ from bench_asr.common import (
     load_jsonl,
     read_audio_float32_16k,
     resolve_deadline_epoch,
+    resolve_sherpa_provider,
     resolve_wav_path,
     summarize_and_save_run,
 )
@@ -44,6 +45,8 @@ from bench_asr.delay_policy import (
     append_trace_jsonl,
     build_full_utterance_trace,
     chunk_endpoints_samples,
+    decode_online_multi_stride,
+    parse_multi_stride_specs,
     reconcile_monotonic_prefix,
 )
 
@@ -76,7 +79,9 @@ def ensure_model(cache_dir: Path) -> Path:
     print(f"[paraformer] Extracting {archive} ...")
     try:
         if shutil.which("tar") is not None:
-            subprocess.run(["tar", "-xjf", str(archive), "-C", str(cache_dir)], check=True)
+            bz2_prog = shutil.which("lbzip2") or shutil.which("pbzip2")
+            tar_cmd = ["tar", "-I", bz2_prog, "-xf", str(archive), "-C", str(cache_dir)] if bz2_prog else ["tar", "-xjf", str(archive), "-C", str(cache_dir)]
+            subprocess.run(tar_cmd, check=True)
         else:
             with tarfile.open(archive, "r:bz2") as tf:
                 try:
@@ -223,16 +228,56 @@ def decode_full(
     return text, stats, build_full_utterance_trace("", text, audio_sec, proc_sec)
 
 
+def _build_run_meta(
+    quant: str,
+    mode: str,
+    delay_policy: str,
+    chunk_ms: float | None,
+    hold_tokens: int,
+    stable_updates: int,
+    tail_pad_sec: float,
+    num_threads: int,
+    provider: str,
+    stopped_early: bool,
+) -> dict[str, Any]:
+    model_label = f"Paraformer-online-transducer ({mode} pre-trained)"
+    if delay_policy == "stability_holdback" and chunk_ms is not None:
+        model_label = f"Paraformer-online-transducer (S{stable_updates}+H{hold_tokens} @ {int(chunk_ms)}ms)"
+    elif delay_policy == "full":
+        model_label = "Paraformer-online-transducer (full)"
+    return {
+        "model": model_label,
+        "model_name": MODEL_NAME,
+        "quant": quant,
+        "precision": f"{quant}-{provider}",
+        "mode": mode,
+        "delay_policy": delay_policy,
+        "chunk_ms": None if delay_policy == "full" else chunk_ms,
+        "hold_tokens": hold_tokens if delay_policy == "stability_holdback" else None,
+        "stable_updates": stable_updates if delay_policy == "stability_holdback" else None,
+        "tail_pad_sec": tail_pad_sec,
+        "num_threads": num_threads,
+        "provider": provider,
+        "stopped_early_deadline": stopped_early,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run sherpa-onnx streaming Paraformer bilingual inference.")
     parser.add_argument("--mode", choices=["online"], default="online")
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--wav-root", type=Path, default=None)
-    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument(
+        "--multi-stride-out",
+        action="append",
+        default=[],
+        help="Single-pass multi-stride output spec STRIDE=OUT_DIR (repeatable, e.g. full=/a 2000ms=/b 500ms=/c 160ms=/d)",
+    )
     parser.add_argument("--cache-dir", type=Path, default=ROOT / "models_cache/paraformer")
-    parser.add_argument("--quant", choices=["fp32", "int8"], default="fp32", help="ONNX precision (fp32 = highest accuracy)")
-    parser.add_argument("--num-threads", type=int, default=4)
-    parser.add_argument("--provider", type=str, default="cpu", choices=["cpu", "cuda"])
+    parser.add_argument("--quant", choices=["auto", "fp32", "int8"], default="auto", help="ONNX precision: auto (fp32) | fp32 | int8")
+    parser.add_argument("--num-threads", type=int, default=2)
+    parser.add_argument("--provider", type=str, default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--chunk-ms", type=float, default=160.0, help="Streaming feed chunk duration in ms (online/delayed)")
     parser.add_argument("--delay-policy", choices=["none", "stability_holdback", "full"], default="none")
     parser.add_argument("--hold-tokens", type=int, default=3, help="Trailing holdback H for stability_holdback")
@@ -244,10 +289,27 @@ def main() -> None:
     args = parser.parse_args()
     deadline_epoch = resolve_deadline_epoch(args.deadline_epoch)
 
+    multi_strides = parse_multi_stride_specs(args.multi_stride_out)
+    if not multi_strides and args.out_dir is None:
+        parser.error("Provide either --out-dir or one or more --multi-stride-out STRIDE=OUT_DIR")
+
+    provider = resolve_sherpa_provider(args.provider, sherpa_onnx)
+    quant = "fp32" if args.quant == "auto" else args.quant
+    if provider == "cuda" and quant == "int8":
+        print(
+            "[paraformer] WARNING: encoder.int8.onnx uses dynamic int8 ops that fall back to CPU under CUDA. "
+            "Use --quant fp32 for native T4 GPU acceleration.",
+            flush=True,
+        )
+
     model_dir = ensure_model(args.cache_dir)
-    enc_file = "encoder.int8.onnx" if args.quant == "int8" else "encoder.onnx"
-    dec_file = "decoder.int8.onnx" if args.quant == "int8" else "decoder.onnx"
-    print(f"[paraformer] Loading {model_dir} ({args.quant}, mode={args.mode}, threads={args.num_threads}) ...")
+    enc_file = "encoder.int8.onnx" if quant == "int8" else "encoder.onnx"
+    dec_file = "decoder.int8.onnx" if quant == "int8" else "decoder.onnx"
+    print(
+        f"[paraformer] Loading {model_dir} (quant={quant}, mode={args.mode}, "
+        f"threads={args.num_threads}, provider={provider}) ...",
+        flush=True,
+    )
     recognizer = sherpa_onnx.OnlineRecognizer.from_paraformer(
         tokens=str(model_dir / "tokens.txt"),
         encoder=str(model_dir / enc_file),
@@ -257,13 +319,116 @@ def main() -> None:
         feature_dim=80,
         decoding_method="greedy_search",
         enable_endpoint_detection=False,
-        provider=args.provider,
+        provider=provider,
     )
 
     items = load_jsonl(args.dataset)
     if args.max_samples is not None:
         items = items[: args.max_samples]
 
+    if multi_strides:
+        done_by_stride: dict[str, dict[str, dict[str, Any]]] = {}
+        ckpt_paths: dict[str, Path] = {}
+        trace_paths: dict[str, Path] = {}
+        for st_name, _cms, out_dir in multi_strides:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ckpt_p = out_dir / "utterance_timings.jsonl"
+            trace_p = out_dir / "commit_trace.jsonl"
+            if args.no_resume:
+                if ckpt_p.is_file():
+                    ckpt_p.unlink()
+                if trace_p.is_file():
+                    trace_p.unlink()
+            ckpt_paths[st_name] = ckpt_p
+            trace_paths[st_name] = trace_p
+            done_by_stride[st_name] = load_checkpoint_jsonl(ckpt_p)
+
+        pending = [
+            it
+            for it in items
+            if any(str(it["key"]) not in done_by_stride[st_name] for st_name, _, _ in multi_strides)
+        ]
+
+        # Warmup ONNX Runtime / CUDA kernels once (excluded from benchmark timing)
+        if pending:
+            wp0 = resolve_wav_path(pending[0]["wav"], args.wav_root)
+            s0, sr0 = read_audio_float32_16k(wp0)
+            _ = decode_full(recognizer, s0[: min(len(s0), sr0)], sr0, args.tail_pad_sec)
+
+        stride_tag = "+".join(st_name for st_name, _, _ in multi_strides)
+        desc = f"Paraformer ({args.mode}, {stride_tag}, {quant}/{provider})"
+        stopped_early = False
+        for it in iter_progress(pending, desc=desc, unit="utt"):
+            if deadline_reached(deadline_epoch):
+                stopped_early = True
+                min_done = min(len(done_by_stride[st_name]) for st_name, _, _ in multi_strides)
+                print(
+                    f"[paraformer] Deadline reached ({min_done}/{len(items)} utts done across {stride_tag}); "
+                    "flushing resumable state and exiting cleanly.",
+                    flush=True,
+                )
+                break
+            key = str(it["key"])
+            wav_path = resolve_wav_path(it["wav"], args.wav_root)
+            if not wav_path.is_file():
+                raise FileNotFoundError(f"Audio file not found: {wav_path}")
+            t_load0 = time.perf_counter()
+            samples, sr = read_audio_float32_16k(wav_path)
+            data_load_sec = time.perf_counter() - t_load0
+            audio_sec = len(samples) / float(sr)
+
+            needed = [(st_name, cms) for st_name, cms, _ in multi_strides if key not in done_by_stride[st_name]]
+            decoded = decode_online_multi_stride(
+                recognizer,
+                samples,
+                sr,
+                args.tail_pad_sec,
+                needed,
+                args.hold_tokens,
+                args.stable_updates,
+            )
+            for st_name, _cms in needed:
+                text, stats, trace = decoded[st_name]
+                trace["key"] = key
+                append_trace_jsonl(trace_paths[st_name], trace)
+                rec = {
+                    "key": key,
+                    "text": text,
+                    "audio_sec": round(audio_sec, 6),
+                    "data_load_sec": round(data_load_sec, 6),
+                    **stats,
+                }
+                append_checkpoint_jsonl(ckpt_paths[st_name], rec)
+                done_by_stride[st_name][key] = rec
+
+        for st_name, cms, out_dir in multi_strides:
+            dpol = "full" if cms is None else "stability_holdback"
+            run_meta = _build_run_meta(
+                quant=quant,
+                mode=args.mode,
+                delay_policy=dpol,
+                chunk_ms=cms,
+                hold_tokens=args.hold_tokens,
+                stable_updates=args.stable_updates,
+                tail_pad_sec=args.tail_pad_sec,
+                num_threads=args.num_threads,
+                provider=provider,
+                stopped_early=stopped_early,
+            )
+            timing = summarize_and_save_run(out_dir, run_meta, items, done_by_stride[st_name])
+            delay_str = f"{timing['delay_ms']:.1f}ms" if timing["delay_ms"] is not None else "n/a"
+            print(
+                f"[paraformer] Finished ({args.mode}, {st_name}, {quant}/{provider}): "
+                f"utts={timing['num_utterances']}/{len(items)}, "
+                f"proc={timing['processing_time_sec']:.2f}s, load_pct={timing['data_load_pct']}%, "
+                f"audio={timing['total_audio_sec']:.2f}s, RTF={timing['rtf']:.4f}, delay={delay_str}",
+                flush=True,
+            )
+        if stopped_early:
+            sys.exit(DEADLINE_EXIT_CODE)
+        return
+
+    assert args.out_dir is not None
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_jsonl = args.out_dir / "utterance_timings.jsonl"
     trace_jsonl = args.out_dir / "commit_trace.jsonl"
@@ -280,7 +445,11 @@ def main() -> None:
         s0, sr0 = read_audio_float32_16k(wp0)
         _ = decode_online(recognizer, s0[: min(len(s0), sr0)], sr0, args.chunk_ms, args.tail_pad_sec)
 
-    desc = f"Paraformer ({args.mode}, {args.delay_policy})" if args.delay_policy != "none" else f"Paraformer ({args.mode})"
+    desc = (
+        f"Paraformer ({args.mode}, {args.delay_policy}, {quant}/{provider})"
+        if args.delay_policy != "none"
+        else f"Paraformer ({args.mode}, {quant}/{provider})"
+    )
     stopped_early = False
     pbar = iter_progress(pending, desc=desc, unit="utt")
     for it in pbar:
@@ -288,7 +457,8 @@ def main() -> None:
             stopped_early = True
             print(
                 f"[paraformer] Deadline reached ({len(done_records)}/{len(items)} utts done); "
-                "flushing resumable state and exiting cleanly."
+                "flushing resumable state and exiting cleanly.",
+                flush=True,
             )
             break
         key = str(it["key"])
@@ -323,33 +493,25 @@ def main() -> None:
         append_checkpoint_jsonl(ckpt_jsonl, rec)
         done_records[key] = rec
 
-    model_label = f"Paraformer-online-transducer ({args.mode} pre-trained)"
-    if args.delay_policy == "stability_holdback":
-        model_label = (
-            f"Paraformer-online-transducer (S{args.stable_updates}+H{args.hold_tokens} @ {int(args.chunk_ms)}ms)"
-        )
-    elif args.delay_policy == "full":
-        model_label = "Paraformer-online-transducer (full)"
-    run_meta = {
-        "model": model_label,
-        "model_name": MODEL_NAME,
-        "quant": args.quant,
-        "mode": args.mode,
-        "delay_policy": args.delay_policy,
-        "chunk_ms": None if args.delay_policy == "full" else args.chunk_ms,
-        "hold_tokens": args.hold_tokens if args.delay_policy == "stability_holdback" else None,
-        "stable_updates": args.stable_updates if args.delay_policy == "stability_holdback" else None,
-        "tail_pad_sec": args.tail_pad_sec,
-        "num_threads": args.num_threads,
-        "provider": args.provider,
-        "stopped_early_deadline": stopped_early,
-    }
+    run_meta = _build_run_meta(
+        quant=quant,
+        mode=args.mode,
+        delay_policy=args.delay_policy,
+        chunk_ms=args.chunk_ms,
+        hold_tokens=args.hold_tokens,
+        stable_updates=args.stable_updates,
+        tail_pad_sec=args.tail_pad_sec,
+        num_threads=args.num_threads,
+        provider=provider,
+        stopped_early=stopped_early,
+    )
     timing = summarize_and_save_run(args.out_dir, run_meta, items, done_records)
     delay_str = f"{timing['delay_ms']:.1f}ms" if timing["delay_ms"] is not None else "n/a"
     print(
-        f"[paraformer] Finished ({args.mode}): utts={timing['num_utterances']}/{len(items)}, "
+        f"[paraformer] Finished ({args.mode}, {quant}/{provider}): utts={timing['num_utterances']}/{len(items)}, "
         f"proc={timing['processing_time_sec']:.2f}s, load_pct={timing['data_load_pct']}%, "
-        f"audio={timing['total_audio_sec']:.2f}s, RTF={timing['rtf']:.4f}, delay={delay_str}"
+        f"audio={timing['total_audio_sec']:.2f}s, RTF={timing['rtf']:.4f}, delay={delay_str}",
+        flush=True,
     )
     if stopped_early:
         sys.exit(DEADLINE_EXIT_CODE)

@@ -4,7 +4,13 @@ version = "0.1.0"
 description = "Isolated uv environment for sherpa-onnx streaming Paraformer bilingual"
 requires-python = ">=3.11,<3.13"
 dependencies = [
-    "sherpa-onnx>=1.10.30",
+    "sherpa-onnx==2.0.3+cuda12.cudnn9.onnxruntime1.28.2; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sherpa-onnx>=2.0.3; sys_platform != 'linux' or platform_machine != 'x86_64'",
+    "nvidia-cublas-cu12>=12.4,<13; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cuda-runtime-cu12>=12.4,<13; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-curand-cu12>=10.3,<11; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cuda-nvrtc-cu12>=12.4,<13; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cudnn-cu12>=9.1,<10; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "numpy>=1.26.0",
     "soundfile>=0.12.1",
     "orjson>=3.10.0",
@@ -13,3 +19,14 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[[tool.uv.index]]
+name = "sherpa-onnx-cuda"
+url = "https://k2-fsa.github.io/sherpa/onnx/cuda.html"
+format = "flat"
+explicit = true
+
+[tool.uv.sources]
+sherpa-onnx = [
+    { index = "sherpa-onnx-cuda", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]

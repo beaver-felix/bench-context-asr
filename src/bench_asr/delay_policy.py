@@ -14,9 +14,11 @@ Generalizes the monotonic prefix commit policy from CopyNE streaming ablations:
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
+import numpy as np
 import orjson
 
 
@@ -324,3 +326,164 @@ def append_trace_jsonl(path: Path, record: dict[str, Any]) -> None:
     with open(path, "ab") as f:
         f.write(orjson.dumps(record))
         f.write(b"\n")
+
+
+def parse_multi_stride_specs(raw_specs: Sequence[str]) -> list[tuple[str, float | None, Path]]:
+    """Parse repeatable `STRIDE=OUT_DIR` specs (e.g. `full=/a`, `2000ms=/b`, `500ms=/c`, `160ms=/d`)."""
+    parsed: list[tuple[str, float | None, Path]] = []
+    seen: set[str] = set()
+    for raw in raw_specs:
+        item = raw.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"Invalid --multi-stride-out spec {raw!r}; expected STRIDE=OUT_DIR")
+        stride_raw, out_raw = item.split("=", 1)
+        key = stride_raw.strip().lower()
+        out_dir = Path(out_raw.strip())
+        if not str(out_dir):
+            raise ValueError(f"Empty output directory in --multi-stride-out spec {raw!r}")
+        if key in ("full", "full_utt", "utterance"):
+            canon = "full"
+            chunk_ms: float | None = None
+        else:
+            ms_str = key[:-2] if key.endswith("ms") else key
+            val = float(ms_str)
+            if val <= 0:
+                raise ValueError(f"Stride ms must be > 0, got {raw!r}")
+            canon = f"{int(val)}ms" if val.is_integer() else f"{val:g}ms"
+            chunk_ms = val
+        if canon in seen:
+            raise ValueError(f"Duplicate stride {canon!r} in --multi-stride-out")
+        seen.add(canon)
+        parsed.append((canon, chunk_ms, out_dir))
+    return parsed
+
+
+def decode_online_multi_stride(
+    recognizer: Any,
+    samples: np.ndarray,
+    sr: int,
+    tail_pad_sec: float,
+    stride_chunks: Sequence[tuple[str, float | None]],
+    hold_tokens: int,
+    stable_updates: int,
+) -> dict[str, tuple[str, dict[str, Any], dict[str, Any]]]:
+    """Run ONE causal streaming pass and derive exact per-stride outputs (`full` + `StabilityHoldback`).
+
+    Because `sherpa_onnx.OnlineRecognizer` is strictly causal with fixed internal encoder chunking,
+    feeding samples along the sorted union of stride endpoints executes the exact same ONNX forward
+    passes once while attributing exact accumulated compute time to each stride's commit cadence.
+    """
+    n_samples = len(samples)
+    audio_sec = n_samples / float(sr) if sr > 0 else 0.0
+    tail = np.zeros(int(tail_pad_sec * sr), dtype=np.float32)
+
+    endpoints_by_stride: dict[str, list[int]] = {}
+    controllers: dict[str, StabilityHoldbackController] = {}
+    for name, chunk_ms in stride_chunks:
+        if chunk_ms is None:
+            endpoints_by_stride[name] = [n_samples] if n_samples > 0 else []
+        else:
+            endpoints_by_stride[name] = chunk_endpoints_samples(n_samples, sample_rate=sr, chunk_ms=chunk_ms)
+            controllers[name] = StabilityHoldbackController(
+                audio_duration_sec=audio_sec,
+                hold_tokens=hold_tokens,
+                stable_updates=stable_updates,
+                chunk_ms=chunk_ms,
+            )
+
+    all_endpoints = sorted({pt for pts in endpoints_by_stride.values() for pt in pts})
+    endpoint_sets = {name: set(pts) for name, pts in endpoints_by_stride.items()}
+    accum_compute = {name: 0.0 for name, _ in stride_chunks}
+
+    stream = recognizer.create_stream()
+    cur_text = ""
+    prev_end = 0
+
+    if not all_endpoints:
+        t0 = time.perf_counter()
+        if len(tail) > 0:
+            stream.accept_waveform(sr, tail)
+        stream.input_finished()
+        while recognizer.is_ready(stream):
+            recognizer.decode_stream(stream)
+        cur_text = str(recognizer.get_result(stream)).strip()
+        proc_sec = time.perf_counter() - t0
+        results: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {}
+        for name, chunk_ms in stride_chunks:
+            if chunk_ms is None:
+                delay_ms = proc_sec * 1000.0
+                stats = {
+                    "proc_sec": round(proc_sec, 6),
+                    "delay_ms": round(delay_ms, 3),
+                    "algo_delay_ms": 0.0,
+                    "compute_tail_delay_ms": round(delay_ms, 3),
+                    "first_token_delay_ms": round(delay_ms, 3),
+                    "n_chunks": 1,
+                    "revised_tokens": 0,
+                }
+                results[name] = (cur_text, stats, build_full_utterance_trace("", cur_text, audio_sec, proc_sec))
+            else:
+                ctrl = controllers[name]
+                units = list(cur_text)
+                ctrl.update(units, received_s=0.0, compute_s=proc_sec, is_final=True, unit_texts=units)
+                final_text = "".join(ctrl.committed).strip()
+                results[name] = (final_text, ctrl.timing_stats(), ctrl.trace_record("", final_text))
+        return results
+
+    for end in all_endpoints:
+        is_final = end == n_samples
+        received_s = end / float(sr)
+        chunk = samples[prev_end:end]
+        t0 = time.perf_counter()
+        if len(chunk) > 0:
+            stream.accept_waveform(sr, chunk)
+        if is_final:
+            if len(tail) > 0:
+                stream.accept_waveform(sr, tail)
+            stream.input_finished()
+        decoded_any = False
+        while recognizer.is_ready(stream):
+            recognizer.decode_stream(stream)
+            decoded_any = True
+        if decoded_any or is_final:
+            cur_text = str(recognizer.get_result(stream)).strip()
+        step_compute_s = time.perf_counter() - t0
+
+        for name, chunk_ms in stride_chunks:
+            accum_compute[name] += step_compute_s
+            if end in endpoint_sets[name] and chunk_ms is not None:
+                ctrl = controllers[name]
+                safe_text = reconcile_monotonic_prefix("".join(ctrl.committed), cur_text)
+                units = list(safe_text)
+                ctrl.update(
+                    current_units=units,
+                    received_s=received_s,
+                    compute_s=accum_compute[name],
+                    is_final=is_final,
+                    unit_texts=units,
+                )
+                accum_compute[name] = 0.0
+        prev_end = end
+
+    results = {}
+    for name, chunk_ms in stride_chunks:
+        if chunk_ms is None:
+            proc_sec = accum_compute[name]
+            delay_ms = proc_sec * 1000.0
+            stats = {
+                "proc_sec": round(proc_sec, 6),
+                "delay_ms": round(delay_ms, 3),
+                "algo_delay_ms": 0.0,
+                "compute_tail_delay_ms": round(delay_ms, 3),
+                "first_token_delay_ms": round(delay_ms, 3),
+                "n_chunks": 1,
+                "revised_tokens": 0,
+            }
+            results[name] = (cur_text, stats, build_full_utterance_trace("", cur_text, audio_sec, proc_sec))
+        else:
+            ctrl = controllers[name]
+            final_text = "".join(ctrl.committed).strip()
+            results[name] = (final_text, ctrl.timing_stats(), ctrl.trace_record("", final_text))
+    return results

@@ -6,9 +6,11 @@ model uv environment can import it via PYTHONPATH without dependency clashes.
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 import statistics
+import sys
 import time
 import wave
 from dataclasses import dataclass, field
@@ -19,6 +21,138 @@ import orjson
 
 # Distinct exit code (EX_TEMPFAIL) for clean 11.5h Kaggle session wall-clock exit.
 DEADLINE_EXIT_CODE = 75
+
+_NVIDIA_PRELOAD_ORDER: tuple[str, ...] = (
+    "libcudart.so.12",
+    "libcublasLt.so.12",
+    "libcublas.so.12",
+    "libcurand.so.10",
+    "libnvrtc.so.12",
+    "libcudnn.so.9",
+    "libcudnn_ops.so.9",
+    "libcudnn_cnn.so.9",
+    "libcudnn_adv.so.9",
+    "libcudnn_graph.so.9",
+    "libcudnn_engines_precompiled.so.9",
+    "libcudnn_engines_runtime_compiled.so.9",
+    "libcudnn_engines_tensor_ir.so.9",
+    "libcudnn_heuristic.so.9",
+)
+_PRELOADED_CUDA_HANDLES: list[ctypes.CDLL] = []
+
+
+def find_nvidia_lib_dirs() -> list[Path]:
+    """Return installed `nvidia/*/lib` directories inside the active Python environment."""
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for entry in sys.path:
+        if not entry:
+            continue
+        nv_root = Path(entry) / "nvidia"
+        if not nv_root.is_dir():
+            continue
+        for lib_dir in sorted(nv_root.glob("*/lib")):
+            resolved = lib_dir.resolve()
+            if resolved.is_dir() and resolved not in seen:
+                seen.add(resolved)
+                dirs.append(resolved)
+    return dirs
+
+
+def preload_nvidia_cuda_libs() -> list[str]:
+    """Preload bundled CUDA 12 / cuDNN 9 shared libs with RTLD_GLOBAL before ORT CUDA dlopen."""
+    lib_dirs = find_nvidia_lib_dirs()
+    if not lib_dirs:
+        return []
+    candidates: dict[str, Path] = {}
+    for d in lib_dirs:
+        for f in d.iterdir():
+            if f.is_file() and ".so" in f.name and f.name not in candidates:
+                candidates[f.name] = f
+
+    loaded: list[str] = []
+    errors: list[str] = []
+    for name in _NVIDIA_PRELOAD_ORDER:
+        target = candidates.get(name)
+        if target is None:
+            continue
+        try:
+            handle = ctypes.CDLL(str(target), mode=ctypes.RTLD_GLOBAL)
+            _PRELOADED_CUDA_HANDLES.append(handle)
+            loaded.append(name)
+        except OSError as exc:
+            errors.append(f"{name}: {exc}")
+    if errors and not loaded:
+        print(f"[cuda] Warning: failed to preload bundled NVIDIA libs: {'; '.join(errors)}", flush=True)
+    return loaded
+
+
+def detect_cuda_device_count() -> int:
+    """Detect visible NVIDIA CUDA GPUs via libcuda driver API without importing torch."""
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if vis is not None and vis.strip() in ("", "-1"):
+        return 0
+    try:
+        libcuda = ctypes.CDLL("libcuda.so.1")
+        if libcuda.cuInit(0) != 0:
+            return 0
+        count = ctypes.c_int(0)
+        if libcuda.cuDeviceGetCount(ctypes.byref(count)) != 0:
+            return 0
+        return max(0, int(count.value))
+    except OSError:
+        return 0
+
+
+def resolve_sherpa_provider(requested: str, sherpa_module: Any) -> str:
+    """Resolve sherpa-onnx provider ('auto' | 'cuda' | 'cpu') and guard against silent CUDA fallback."""
+    req = (requested or "auto").strip().lower()
+    if req not in ("auto", "cuda", "cpu"):
+        raise ValueError(f"Unsupported sherpa-onnx provider: {requested!r} (expected auto|cuda|cpu)")
+    if req == "cpu":
+        return "cpu"
+
+    preload_nvidia_cuda_libs()
+    pkg_dir = Path(sherpa_module.__file__).resolve().parent
+    cuda_ep = pkg_dir / "lib" / "libonnxruntime_providers_cuda.so"
+    shared_ep = pkg_dir / "lib" / "libonnxruntime_providers_shared.so"
+    has_cuda_ep = cuda_ep.is_file()
+    n_gpus = detect_cuda_device_count()
+
+    if n_gpus == 0:
+        if req == "auto":
+            print("[sherpa] provider=auto -> cpu (no CUDA GPU visible)", flush=True)
+            return "cpu"
+        raise RuntimeError("Requested --provider cuda, but no CUDA GPU is visible (cuDeviceGetCount == 0).")
+
+    if not has_cuda_ep:
+        if req == "auto":
+            print(f"[sherpa] provider=auto -> cpu (missing {cuda_ep.name}; CPU-only sherpa-onnx wheel)", flush=True)
+            return "cpu"
+        raise RuntimeError(
+            f"Requested --provider cuda, but {cuda_ep} is missing. "
+            "Install the CUDA wheel via `bash scripts/setup_envs.sh`."
+        )
+
+    # Verify core CUDA 12 runtime/BLAS/cuRAND shared libs are resolvable before ORT dlopens CUDA EP.
+    # Never dlopen libonnxruntime_providers_cuda.so directly: ORT initializes its ProviderHost inside its own loader.
+    required_cuda_libs = ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12", "libcurand.so.10")
+    missing_libs: list[str] = []
+    for soname in required_cuda_libs:
+        try:
+            ctypes.CDLL(soname, mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            missing_libs.append(soname)
+    if missing_libs:
+        msg = f"missing CUDA 12 libs: {', '.join(missing_libs)}"
+        if req == "auto":
+            print(f"[sherpa] provider=auto -> cpu ({msg})", flush=True)
+            return "cpu"
+        raise RuntimeError(
+            f"Requested --provider cuda, but {msg}. "
+            "Ensure nvidia-*-cu12 packages are synced via `bash scripts/setup_envs.sh`."
+        )
+    return "cuda"
 
 
 def resolve_deadline_epoch(explicit: float | None = None) -> float | None:

@@ -16,8 +16,8 @@ Precision benchmark evaluating **CopyNE** (`conf/copyne-conformer.yaml` + `avg.m
 | --- | --- | --- | --- |
 | `copyne_wo_hotword` | CopyNE (pre-trained w/o hotword) | `envs/copyne` | Full-utterance, empty NE dict (pure null context $e_0=\varnothing$), beam=10 |
 | `copyne_w_hotword` | CopyNE (pre-trained w/ hotword) | `envs/copyne` | Full-utterance, full `test_ne.vocab` (1,186 NEs), `copy_threshold=0.9`, beam=10 |
-| `zipformer_online_online_mode` | Zipformer-online-transducer (online pre-trained) | `envs/zipformer` | `sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30`, simulated 160ms chunk streaming |
-| `paraformer_online_online_mode` | Paraformer-online-transducer (online pre-trained) | `envs/paraformer` | `csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en`, simulated 160ms chunk streaming |
+| `zipformer_online_online_mode` | Zipformer-online-transducer (online pre-trained) | `envs/zipformer` | `sherpa-onnx-streaming-zipformer-zh-xlarge-fp16-2025-06-30` (CUDA FP16; auto-falls back to `int8` on CPU), simulated 160ms chunk streaming |
+| `paraformer_online_online_mode` | Paraformer-online-transducer (online pre-trained) | `envs/paraformer` | `csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en` (CUDA FP32), simulated 160ms chunk streaming |
 
 ### 2. Generalized Delayed Suite (`--suite delayed`, 4 configs @ `S=2, H=3, 2000ms`)
 
@@ -56,10 +56,11 @@ Precision benchmark evaluating **CopyNE** (`conf/copyne-conformer.yaml` + `avg.m
 
 ### Kaggle Notebook (2× T4 Tuned)
 - [`kaggle_benchmark.ipynb`](kaggle_benchmark.ipynb): Unified Kaggle runner covering all 3 suites via `SUITE = 'ablation' | 'baseline' | 'delayed'` (defaults to 16-config stride ablation across `160ms`, `500ms`, `2000ms`, `full`) with:
-  - `torch.float16` autocast + decoder `F.scaled_dot_product_attention` + cached `SimpleAttention` projections on CopyNE
-  - 2× T4 independent 1-GPU parallelism (`OMP_NUM_THREADS=2` / `--copyne-cpu-threads 2`, zero PCIe sync)
+  - Full T4 GPU acceleration across all 3 families: CopyNE (`torch.float16` autocast + SDPA), Zipformer (`fp16` ONNX Runtime CUDA 12 + cuDNN 9), Paraformer (`fp32` ONNX Runtime CUDA 12 + cuDNN 9)
+  - Single-pass multi-stride coalescing for Zipformer & Paraformer (`160ms`/`500ms`/`2000ms`/`full` derived from 1 causal pass, 4× wall-clock cut)
+  - 2× T4 independent 1-GPU parallelism (Zipformer GPU 0 + Paraformer GPU 1 concurrently, CopyNE pairs across GPU 0 & GPU 1, `OMP_NUM_THREADS=2` / `--sherpa-threads 2`, zero PCIe sync)
   - Hot-data preload (`/kaggle/input` → `/tmp/aishell_hot`) + shared `/tmp/copyne_fbank_cache`
-  - 20-utt pre-flight smoke test (FP16 check, VRAM/util, `data_load_pct`, `< 11.5h` wall-time & `< 20 GB` disk projections)
+  - 20-utt pre-flight smoke test (CUDA/FP16 active check, VRAM/util, `data_load_pct`, `< 11.5h` wall-time & `< 20 GB` disk projections)
   - 11.5h hard-exit (`--deadline-epoch` / `BENCH_DEADLINE_EPOCH`, exit code `75`) + `RESUME_FROM` multi-session resume.
 
 ### CLI Examples

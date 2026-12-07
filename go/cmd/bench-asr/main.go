@@ -122,11 +122,13 @@ func main() {
 		copynePrec := fs.String("copyne-precision", "auto", "CopyNE compute precision: auto (fp16 on CUDA) | fp16 | fp32")
 		copyneThreads := fs.Int("copyne-cpu-threads", 2, "CopyNE PyTorch intra-op CPU threads (2 per GPU on Kaggle 4 vCPUs)")
 		copyneFbankCache := fs.String("copyne-fbank-cache", "", "Optional /tmp dir to cache CopyNE 80-mel fbank features across strides")
-		sherpaThreads := fs.Int("sherpa-threads", 4, "sherpa-onnx CPU threads")
+		sherpaThreads := fs.Int("sherpa-threads", 2, "sherpa-onnx CPU threads (2 avoids HT thrash on 4-vCPU Kaggle)")
+		sherpaProvider := fs.String("sherpa-provider", "auto", "sherpa-onnx execution provider: auto (cuda when GPU available) | cuda | cpu")
 		chunkMs := fs.Float64("chunk-ms", 0.0, "Streaming/commit chunk size in ms (default: 160 for baseline, 2000 for delayed; fixed per config in ablation)")
 		holdTokens := fs.Int("hold-tokens", 3, "Trailing holdback H for --suite delayed / ablation")
 		stableUpdates := fs.Int("stable-updates", 2, "Consecutive stable updates S for --suite delayed / ablation")
-		paraQuant := fs.String("paraformer-quant", "fp32", "Paraformer ONNX precision: fp32 | int8")
+		zipQuant := fs.String("zipformer-quant", "auto", "Zipformer ONNX precision: auto (fp16 on cuda, int8 on cpu) | fp16 | int8")
+		paraQuant := fs.String("paraformer-quant", "auto", "Paraformer ONNX precision: auto (fp32) | fp32 | int8")
 		deadlineEpoch := fs.Float64("deadline-epoch", 0.0, "Optional Unix epoch hard-exit deadline (or BENCH_DEADLINE_EPOCH env)")
 		_ = fs.Parse(os.Args[2:])
 
@@ -172,9 +174,11 @@ func main() {
 			CopyNECPUThreads: *copyneThreads,
 			CopyNEFbankCache: *copyneFbankCache,
 			SherpaThreads:    *sherpaThreads,
+			SherpaProvider:   *sherpaProvider,
 			ChunkMs:          resolvedChunkMs,
 			HoldTokens:       *holdTokens,
 			StableUpdates:    *stableUpdates,
+			ZipformerQuant:   *zipQuant,
 			ParaformerQuant:  *paraQuant,
 			DeadlineEpoch:    *deadlineEpoch,
 		}

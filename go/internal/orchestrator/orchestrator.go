@@ -46,11 +46,28 @@ type Config struct {
 	CopyNECPUThreads int
 	CopyNEFbankCache string
 	SherpaThreads    int
+	SherpaProvider   string // auto | cuda | cpu
 	ChunkMs          float64
 	HoldTokens       int
 	StableUpdates    int
-	ParaformerQuant  string
+	ZipformerQuant   string // auto | fp16 | int8
+	ParaformerQuant  string // auto | fp32 | int8
 	DeadlineEpoch    float64
+}
+
+func findVenvNvidiaLibDirs(envDir string) []string {
+	pattern := filepath.Join(envDir, ".venv", "lib", "python*", "site-packages", "nvidia", "*", "lib")
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+	var dirs []string
+	for _, m := range matches {
+		if st, err := os.Stat(m); err == nil && st.IsDir() {
+			dirs = append(dirs, m)
+		}
+	}
+	return dirs
 }
 
 func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []string) error {
@@ -66,9 +83,12 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 	cmd.Stderr = os.Stderr
 
 	srcPath := filepath.Join(repoRoot, "src")
+	nvLibDirs := findVenvNvidiaLibDirs(envDir)
+	nvLibPrefix := strings.Join(nvLibDirs, string(os.PathListSeparator))
 	var cleanEnv []string
 	hasLinkMode := false
 	hasPythonPath := false
+	hasLDLibPath := false
 	hasUnbuffered := false
 	hasNoProgress := false
 	hasTqdmDisable := false
@@ -97,6 +117,17 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 				kv = "PYTHONPATH=" + srcPath
 			}
 		}
+		if strings.HasPrefix(kv, "LD_LIBRARY_PATH=") {
+			hasLDLibPath = true
+			if nvLibPrefix != "" {
+				existing := strings.TrimPrefix(kv, "LD_LIBRARY_PATH=")
+				if existing != "" {
+					kv = "LD_LIBRARY_PATH=" + nvLibPrefix + string(os.PathListSeparator) + existing
+				} else {
+					kv = "LD_LIBRARY_PATH=" + nvLibPrefix
+				}
+			}
+		}
 		cleanEnv = append(cleanEnv, kv)
 	}
 	if !hasLinkMode {
@@ -104,6 +135,9 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 	}
 	if !hasPythonPath {
 		cleanEnv = append(cleanEnv, "PYTHONPATH="+srcPath)
+	}
+	if !hasLDLibPath && nvLibPrefix != "" {
+		cleanEnv = append(cleanEnv, "LD_LIBRARY_PATH="+nvLibPrefix)
 	}
 	if !hasUnbuffered {
 		cleanEnv = append(cleanEnv, "PYTHONUNBUFFERED=1")
@@ -118,6 +152,84 @@ func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []stri
 
 	fmt.Printf("\n[bench] >>> (%s) %s\n", envName, filepath.Base(pythonArgs[0]))
 	return cmd.Run()
+}
+
+func canCoalesceStreamingSpec(spec aggregate.ModelSpec) bool {
+	if spec.Backend != "uv" {
+		return false
+	}
+	if spec.EnvName != "zipformer" && spec.EnvName != "paraformer" {
+		return false
+	}
+	return spec.Stride == "full" || spec.DelayPolicy == "stability_holdback"
+}
+
+func strideTokenForSpec(spec aggregate.ModelSpec, cfg Config) string {
+	if strings.EqualFold(spec.Stride, "full") {
+		return "full"
+	}
+	if spec.Stride != "" {
+		return spec.Stride
+	}
+	chunkMs := spec.FixedChunkMs
+	if chunkMs <= 0 {
+		chunkMs = cfg.ChunkMs
+	}
+	if chunkMs <= 0 {
+		chunkMs = 2000.0
+	}
+	return strconv.FormatFloat(chunkMs, 'f', -1, 64) + "ms"
+}
+
+func buildMultiStrideRunnerArgs(group []aggregate.ModelSpec, cfg Config, resultsSplitDir string) []string {
+	first := group[0]
+	args := []string{
+		filepath.Join(cfg.RepoRoot, first.RunnerScript),
+		"--mode", "online",
+		"--dataset", cfg.DatasetPath,
+	}
+	if cfg.WavRoot != "" {
+		args = append(args, "--wav-root", cfg.WavRoot)
+	}
+	if cfg.MaxSamples > 0 {
+		args = append(args, "--max-samples", strconv.Itoa(cfg.MaxSamples))
+	}
+	if cfg.NoResume {
+		args = append(args, "--no-resume")
+	}
+	if cfg.DeadlineEpoch > 0 {
+		args = append(args, "--deadline-epoch", strconv.FormatFloat(cfg.DeadlineEpoch, 'f', 3, 64))
+	}
+	args = append(args, "--num-threads", strconv.Itoa(maxInt(cfg.SherpaThreads, 1)))
+	provider := strings.TrimSpace(cfg.SherpaProvider)
+	if provider == "" {
+		provider = "auto"
+	}
+	args = append(args, "--provider", provider)
+	if first.EnvName == "zipformer" && cfg.ZipformerQuant != "" {
+		args = append(args, "--quant", cfg.ZipformerQuant)
+	}
+	if first.EnvName == "paraformer" && cfg.ParaformerQuant != "" {
+		args = append(args, "--quant", cfg.ParaformerQuant)
+	}
+	hold := cfg.HoldTokens
+	if hold < 0 {
+		hold = 3
+	}
+	stable := cfg.StableUpdates
+	if stable < 1 {
+		stable = 2
+	}
+	args = append(args,
+		"--hold-tokens", strconv.Itoa(hold),
+		"--stable-updates", strconv.Itoa(stable),
+	)
+	for _, spec := range group {
+		st := strideTokenForSpec(spec, cfg)
+		runDir := filepath.Join(resultsSplitDir, spec.RunID)
+		args = append(args, "--multi-stride-out", st+"="+runDir)
+	}
+	return args
 }
 
 func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) []string {
@@ -157,8 +269,16 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 		}
 	case "zipformer", "paraformer":
 		args = append(args, "--num-threads", strconv.Itoa(maxInt(cfg.SherpaThreads, 1)))
+		provider := strings.TrimSpace(cfg.SherpaProvider)
+		if provider == "" {
+			provider = "auto"
+		}
+		args = append(args, "--provider", provider)
 		if spec.IsStreaming && spec.DelayPolicy == "" {
 			args = append(args, "--chunk-ms", strconv.FormatFloat(cfg.ChunkMs, 'f', -1, 64))
+		}
+		if spec.EnvName == "zipformer" && cfg.ZipformerQuant != "" {
+			args = append(args, "--quant", cfg.ZipformerQuant)
 		}
 		if spec.EnvName == "paraformer" && cfg.ParaformerQuant != "" {
 			args = append(args, "--quant", cfg.ParaformerQuant)
@@ -329,56 +449,87 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 	deadlineHit := false
 
 	if !cfg.SkipInference {
-		for _, spec := range selected {
+		for i := 0; i < len(selected); {
+			spec := selected[i]
 			if effectiveDeadline > 0 && float64(time.Now().Unix()) >= effectiveDeadline {
 				fmt.Printf("[bench] Deadline reached before %s; stopping cleanly to finalize summaries.\n", spec.RunID)
 				deadlineHit = true
 				break
 			}
-			runDir := filepath.Join(resultsSplitDir, spec.RunID)
-			var runErr error
 
-			switch spec.Backend {
-			case "uv":
-				pyArgs := buildPythonRunnerArgs(spec, cfg, runDir)
+			// Coalesce consecutive streaming ablation configs of the same model family into ONE single causal pass.
+			group := []aggregate.ModelSpec{spec}
+			if canCoalesceStreamingSpec(spec) {
+				for j := i + 1; j < len(selected); j++ {
+					nxt := selected[j]
+					if nxt.EnvName == spec.EnvName && canCoalesceStreamingSpec(nxt) {
+						group = append(group, nxt)
+					} else {
+						break
+					}
+				}
+			}
+
+			var runErr error
+			groupTag := spec.RunID
+			if len(group) >= 2 {
+				strides := make([]string, len(group))
+				for k, s := range group {
+					strides[k] = strideTokenForSpec(s, cfg)
+				}
+				groupTag = fmt.Sprintf("%s[%s]", spec.EnvName, strings.Join(strides, "+"))
+				fmt.Printf("[bench] Coalescing %d %s strides into single causal pass: %s\n", len(group), spec.EnvName, strings.Join(strides, ", "))
+				pyArgs := buildMultiStrideRunnerArgs(group, cfg, resultsSplitDir)
 				runErr = runInUVEnv(ctx, cfg.RepoRoot, spec.EnvName, pyArgs)
-			default:
-				runErr = fmt.Errorf("unsupported backend %q for %s", spec.Backend, spec.RunID)
+			} else {
+				runDir := filepath.Join(resultsSplitDir, spec.RunID)
+				switch spec.Backend {
+				case "uv":
+					pyArgs := buildPythonRunnerArgs(spec, cfg, runDir)
+					runErr = runInUVEnv(ctx, cfg.RepoRoot, spec.EnvName, pyArgs)
+				default:
+					runErr = fmt.Errorf("unsupported backend %q for %s", spec.Backend, spec.RunID)
+				}
 			}
 
 			var exitErr *exec.ExitError
 			if runErr != nil && errors.As(runErr, &exitErr) && exitErr.ExitCode() == DeadlineExitCode {
-				fmt.Printf("[bench] %s exited cleanly at 11.5h deadline (exit %d); evaluating completed subset.\n", spec.RunID, DeadlineExitCode)
+				fmt.Printf("[bench] %s exited cleanly at 11.5h deadline (exit %d); evaluating completed subset.\n", groupTag, DeadlineExitCode)
 				deadlineHit = true
 				runErr = nil
 			}
 
 			if runErr != nil {
-				failures = append(failures, runFailure{runID: spec.RunID, err: runErr})
-				fmt.Fprintf(os.Stderr, "[bench] ERROR in %s: %v\n", spec.RunID, runErr)
+				failures = append(failures, runFailure{runID: groupTag, err: runErr})
+				fmt.Fprintf(os.Stderr, "[bench] ERROR in %s: %v\n", groupTag, runErr)
 				if !cfg.ContinueOnError {
 					return runErr
 				}
+				i += len(group)
 				continue
 			}
 
-			predPath := filepath.Join(runDir, "pred.asr")
-			if st, err := os.Stat(predPath); err == nil && !st.IsDir() {
-				m, err := EvaluateRunDir(cfg.DatasetPath, cfg.NEVocabPath, runDir, "", evalOpts)
-				if err != nil {
-					return fmt.Errorf("evaluate %s: %w", spec.RunID, err)
+			for _, gSpec := range group {
+				runDir := filepath.Join(resultsSplitDir, gSpec.RunID)
+				predPath := filepath.Join(runDir, "pred.asr")
+				if st, err := os.Stat(predPath); err == nil && !st.IsDir() {
+					m, err := EvaluateRunDir(cfg.DatasetPath, cfg.NEVocabPath, runDir, "", evalOpts)
+					if err != nil {
+						return fmt.Errorf("evaluate %s: %w", gSpec.RunID, err)
+					}
+					neWER, uWER := 0.0, 0.0
+					if m.NEWER != nil {
+						neWER = *m.NEWER
+					}
+					if m.UWER != nil {
+						uWER = *m.UWER
+					}
+					fmt.Printf("[eval] %s: CER=%.2f%% | NE-CER=%.2f%% | NE-WER=%.2f%% | U-CER=%.2f%% | U-WER=%.2f%% | NE-Recall=%.2f%% (NE S/D/I/N=%d/%d/%d/%d, U S/D/I/N=%d/%d/%d/%d)\n",
+						gSpec.RunID, m.CER, m.NECER, neWER, m.UCER, uWER, m.NERecall,
+						m.NES, m.NED, m.NEI, m.NEN, m.US, m.UD, m.UI, m.UN)
 				}
-				neWER, uWER := 0.0, 0.0
-				if m.NEWER != nil {
-					neWER = *m.NEWER
-				}
-				if m.UWER != nil {
-					uWER = *m.UWER
-				}
-				fmt.Printf("[eval] %s: CER=%.2f%% | NE-CER=%.2f%% | NE-WER=%.2f%% | U-CER=%.2f%% | U-WER=%.2f%% | NE-Recall=%.2f%% (NE S/D/I/N=%d/%d/%d/%d, U S/D/I/N=%d/%d/%d/%d)\n",
-					spec.RunID, m.CER, m.NECER, neWER, m.UCER, uWER, m.NERecall,
-					m.NES, m.NED, m.NEI, m.NEN, m.US, m.UD, m.UI, m.UN)
 			}
+			i += len(group)
 			if deadlineHit {
 				break
 			}
