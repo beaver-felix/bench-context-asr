@@ -26,7 +26,7 @@ if ! command -v uv >/dev/null 2>&1; then
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
-ALL_ENVS=(copyne zipformer paraformer)
+ALL_ENVS=(copyne paraformer zipformer)
 if [ "$#" -gt 0 ]; then
     TARGETS=("$@")
 else

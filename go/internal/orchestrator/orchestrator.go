@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -393,6 +394,28 @@ func EvaluateSplitDirForSuite(suite, datasetPath, neVocabPath, resultsSplitDir s
 	return arts, nil
 }
 
+func familyRunPriority(family string) int {
+	switch strings.ToLower(strings.TrimSpace(family)) {
+	case "copyne":
+		return 0
+	case "paraformer":
+		return 1
+	case "zipformer":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func orderSpecsForRun(specs []aggregate.ModelSpec) []aggregate.ModelSpec {
+	ordered := make([]aggregate.ModelSpec, len(specs))
+	copy(ordered, specs)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return familyRunPriority(ordered[i].Family) < familyRunPriority(ordered[j].Family)
+	})
+	return ordered
+}
+
 func RunBenchmark(ctx context.Context, cfg Config) error {
 	suite := strings.TrimSpace(cfg.Suite)
 	if suite == "" {
@@ -415,6 +438,8 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 			selected = append(selected, spec)
 		}
 	}
+
+	selected = orderSpecsForRun(selected)
 
 	splitName := strings.TrimSuffix(filepath.Base(cfg.DatasetPath), filepath.Ext(cfg.DatasetPath))
 	resultsSplitDir := filepath.Join(cfg.ResultsRoot, splitName)

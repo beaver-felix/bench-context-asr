@@ -73,3 +73,30 @@ func TestBuildMultiStrideRunnerArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestOrderSpecsForRun(t *testing.T) {
+	ablation, err := aggregate.ModelsForSuite("ablation")
+	if err != nil {
+		t.Fatalf("ModelsForSuite(ablation): %v", err)
+	}
+	ordered := orderSpecsForRun(ablation)
+	if len(ordered) != 16 {
+		t.Fatalf("expected 16 specs, got %d", len(ordered))
+	}
+	// Expect copyne (0..7) >> paraformer (8..11) >> zipformer (12..15)
+	for i := 0; i < 8; i++ {
+		if ordered[i].Family != "copyne" {
+			t.Fatalf("ordered[%d].Family = %s, want copyne", i, ordered[i].Family)
+		}
+	}
+	for i := 8; i < 12; i++ {
+		if ordered[i].Family != "paraformer" {
+			t.Fatalf("ordered[%d].Family = %s, want paraformer", i, ordered[i].Family)
+		}
+	}
+	for i := 12; i < 16; i++ {
+		if ordered[i].Family != "zipformer" {
+			t.Fatalf("ordered[%d].Family = %s, want zipformer", i, ordered[i].Family)
+		}
+	}
+}
