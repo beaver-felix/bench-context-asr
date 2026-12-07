@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bootstrap isolated uv environments for the 5 Python ML model runtimes
-# (eval, orchestrator, and Doubao-ASR run natively in the static Go binary bin/bench-asr).
+# Bootstrap isolated uv environments for the 3 self-hosted ML runtimes
+# (eval and orchestrator run natively in the static Go binary bin/bench-asr).
 # Usage:
-#   ./scripts/setup_envs.sh                    # sync all 5 ML environments
-#   ./scripts/setup_envs.sh copyne zipformer   # sync specific environments
+#   ./scripts/setup_envs.sh                             # sync all 3 ML environments
+#   ./scripts/setup_envs.sh copyne zipformer paraformer # sync specific environments
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -25,7 +25,7 @@ if ! command -v uv >/dev/null 2>&1; then
     export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
-ALL_ENVS=(copyne qwen3_asr zipformer paraformer voxtral)
+ALL_ENVS=(copyne zipformer paraformer)
 if [ "$#" -gt 0 ]; then
     TARGETS=("$@")
 else

@@ -3,8 +3,8 @@
 
 Runs in isolated `envs/paraformer` uv environment.
 Supports:
-  --mode offline : Full-utterance decoding (accept entire waveform + tail pad -> decode)
-  --mode online  : Simulated real-time chunk-by-chunk streaming with discrete-event Delay (ms)
+  --mode online : Simulated real-time chunk-by-chunk streaming with discrete-event Delay (ms)
+                  (and optional `--delay-policy stability_holdback` commit control)
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from bench_asr.common import (
 from bench_asr.delay_policy import (
     StabilityHoldbackController,
     append_trace_jsonl,
+    build_full_utterance_trace,
     chunk_endpoints_samples,
     reconcile_monotonic_prefix,
 )
@@ -88,34 +89,6 @@ def ensure_model(cache_dir: Path) -> Path:
         raise FileNotFoundError(f"Expected model files missing in {model_dir}")
     ok_marker.write_text("ok\n", encoding="utf-8")
     return model_dir
-
-
-def decode_offline(
-    recognizer: sherpa_onnx.OnlineRecognizer,
-    samples: np.ndarray,
-    sr: int,
-    tail_pad_sec: float,
-) -> tuple[str, dict[str, Any]]:
-    tail = np.zeros(int(tail_pad_sec * sr), dtype=np.float32)
-    t0 = time.perf_counter()
-    stream = recognizer.create_stream()
-    stream.accept_waveform(sr, samples)
-    if len(tail) > 0:
-        stream.accept_waveform(sr, tail)
-    stream.input_finished()
-    while recognizer.is_ready(stream):
-        recognizer.decode_stream(stream)
-    text = str(recognizer.get_result(stream)).strip()
-    t1 = time.perf_counter()
-    proc_sec = t1 - t0
-    delay_ms = proc_sec * 1000.0
-    return text, {
-        "proc_sec": round(proc_sec, 6),
-        "delay_ms": round(delay_ms, 3),
-        "algo_delay_ms": 0.0,
-        "compute_tail_delay_ms": round(delay_ms, 3),
-        "first_token_delay_ms": round(delay_ms, 3),
-    }
 
 
 def decode_online(
@@ -215,9 +188,41 @@ def decode_delayed(
     return final_text, ctrl.timing_stats(), ctrl.trace_record("", final_text)
 
 
+def decode_full(
+    recognizer: sherpa_onnx.OnlineRecognizer,
+    samples: np.ndarray,
+    sr: int,
+    tail_pad_sec: float,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Single full-utterance pass + final-flush commit trace for `full` stride ablation."""
+    audio_sec = len(samples) / float(sr)
+    tail = np.zeros(int(tail_pad_sec * sr), dtype=np.float32)
+    t0 = time.perf_counter()
+    stream = recognizer.create_stream()
+    stream.accept_waveform(sr, samples)
+    if len(tail) > 0:
+        stream.accept_waveform(sr, tail)
+    stream.input_finished()
+    while recognizer.is_ready(stream):
+        recognizer.decode_stream(stream)
+    text = str(recognizer.get_result(stream)).strip()
+    proc_sec = time.perf_counter() - t0
+    delay_ms = proc_sec * 1000.0
+    stats = {
+        "proc_sec": round(proc_sec, 6),
+        "delay_ms": round(delay_ms, 3),
+        "algo_delay_ms": 0.0,
+        "compute_tail_delay_ms": round(delay_ms, 3),
+        "first_token_delay_ms": round(delay_ms, 3),
+        "n_chunks": 1,
+        "revised_tokens": 0,
+    }
+    return text, stats, build_full_utterance_trace("", text, audio_sec, proc_sec)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run sherpa-onnx streaming Paraformer bilingual inference.")
-    parser.add_argument("--mode", choices=["offline", "online"], required=True)
+    parser.add_argument("--mode", choices=["online"], default="online")
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--wav-root", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, required=True)
@@ -226,7 +231,7 @@ def main() -> None:
     parser.add_argument("--num-threads", type=int, default=4)
     parser.add_argument("--provider", type=str, default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--chunk-ms", type=float, default=160.0, help="Streaming feed chunk duration in ms (online/delayed)")
-    parser.add_argument("--delay-policy", choices=["none", "stability_holdback"], default="none")
+    parser.add_argument("--delay-policy", choices=["none", "stability_holdback", "full"], default="none")
     parser.add_argument("--hold-tokens", type=int, default=3, help="Trailing holdback H for stability_holdback")
     parser.add_argument("--stable-updates", type=int, default=2, help="Consecutive stable updates S for stability_holdback")
     parser.add_argument("--tail-pad-sec", type=float, default=0.66, help="Trailing silence padding for final CIF flush")
@@ -268,7 +273,7 @@ def main() -> None:
     if pending:
         wp0 = resolve_wav_path(pending[0]["wav"], args.wav_root)
         s0, sr0 = read_audio_float32_16k(wp0)
-        _ = decode_offline(recognizer, s0, sr0, args.tail_pad_sec)
+        _ = decode_online(recognizer, s0[: min(len(s0), sr0)], sr0, args.chunk_ms, args.tail_pad_sec)
 
     desc = f"Paraformer ({args.mode}, {args.delay_policy})" if args.delay_policy != "none" else f"Paraformer ({args.mode})"
     pbar = tqdm(pending, desc=desc, unit="utt")
@@ -280,14 +285,16 @@ def main() -> None:
         samples, sr = read_audio_float32_16k(wav_path)
         audio_sec = len(samples) / float(sr)
 
-        if args.delay_policy != "none":
+        if args.delay_policy == "stability_holdback":
             text, stats, trace = decode_delayed(
                 recognizer, samples, sr, args.chunk_ms, args.tail_pad_sec, args.hold_tokens, args.stable_updates
             )
             trace["key"] = key
             append_trace_jsonl(trace_jsonl, trace)
-        elif args.mode == "offline":
-            text, stats = decode_offline(recognizer, samples, sr, args.tail_pad_sec)
+        elif args.delay_policy == "full":
+            text, stats, trace = decode_full(recognizer, samples, sr, args.tail_pad_sec)
+            trace["key"] = key
+            append_trace_jsonl(trace_jsonl, trace)
         else:
             text, stats = decode_online(recognizer, samples, sr, args.chunk_ms, args.tail_pad_sec)
 
@@ -301,19 +308,21 @@ def main() -> None:
         done_records[key] = rec
 
     model_label = f"Paraformer-online-transducer ({args.mode} pre-trained)"
-    if args.delay_policy != "none":
+    if args.delay_policy == "stability_holdback":
         model_label = (
             f"Paraformer-online-transducer (S{args.stable_updates}+H{args.hold_tokens} @ {int(args.chunk_ms)}ms)"
         )
+    elif args.delay_policy == "full":
+        model_label = "Paraformer-online-transducer (full)"
     run_meta = {
         "model": model_label,
         "model_name": MODEL_NAME,
         "quant": args.quant,
         "mode": args.mode,
         "delay_policy": args.delay_policy,
-        "chunk_ms": args.chunk_ms if (args.mode == "online" or args.delay_policy != "none") else None,
-        "hold_tokens": args.hold_tokens if args.delay_policy != "none" else None,
-        "stable_updates": args.stable_updates if args.delay_policy != "none" else None,
+        "chunk_ms": None if args.delay_policy == "full" else args.chunk_ms,
+        "hold_tokens": args.hold_tokens if args.delay_policy == "stability_holdback" else None,
+        "stable_updates": args.stable_updates if args.delay_policy == "stability_holdback" else None,
         "tail_pad_sec": args.tail_pad_sec,
         "num_threads": args.num_threads,
         "provider": args.provider,

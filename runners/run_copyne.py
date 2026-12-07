@@ -41,6 +41,7 @@ from bench_asr.common import (
 from bench_asr.delay_policy import (
     StabilityHoldbackController,
     append_trace_jsonl,
+    build_full_utterance_trace,
     chunk_endpoints_fbank,
 )
 
@@ -287,6 +288,7 @@ def _prefix_forced_hooks(
         model.batch_build_hyps = old_build
 
 
+@torch.inference_mode()
 def infer_copyne_delayed(
     model: Any,
     wav_path: Path,
@@ -307,9 +309,10 @@ def infer_copyne_delayed(
     """Run growing-prefix Stability + Holdback delayed decoding on one utterance."""
     t_feat0 = time.perf_counter()
     fbank, duration_sec = extract_fbank(wav_path, num_mel_bins=num_mel_bins, dither=dither)
+    fbank_dev = fbank.to(device)
     feat_sec = time.perf_counter() - t_feat0
 
-    total_frames = int(fbank.shape[0])
+    total_frames = int(fbank_dev.shape[0])
     endpoints = chunk_endpoints_fbank(total_frames, frame_shift_ms=10.0, frame_length_ms=25.0, chunk_ms=chunk_ms)
     ctrl = StabilityHoldbackController(
         audio_duration_sec=duration_sec,
@@ -322,59 +325,57 @@ def infer_copyne_delayed(
     for idx, end_frame in enumerate(endpoints):
         is_final = end_frame == total_frames
         received_s = duration_sec if is_final else ((end_frame - 1) * 10.0 + 25.0) / 1000.0
-        prefix_feat = fbank[:end_frame]
-        speech = prefix_feat.unsqueeze(0).to(device)
+        speech = fbank_dev[:end_frame].unsqueeze(0)
         lengths = torch.tensor([end_frame], dtype=torch.int32, device=device)
 
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
-        with torch.no_grad():
-            enc_out, enc_mask = model._forward_encoder(
-                speech,
-                lengths,
-                decoding_chunk_size=-1,
-                num_decoding_left_chunks=-1,
-                simulate_streaming=False,
-            )
-            committed_ids = [int(x) for x in ctrl.committed]
-            collector: dict[str, Any] = {}
-            if len(committed_ids) >= enc_out.size(1):
-                hyp_ids = list(committed_ids)
-                copy_spans: list[tuple[int, int]] = []
-            else:
-                with _prefix_forced_hooks(
-                    model, enc_out, enc_mask, committed_ids, context_tensor, use_copy, collector
-                ):
-                    dummy_speech = enc_out.new_zeros((1, 1, 1))
-                    dummy_len = torch.ones(1, dtype=torch.int32, device=device)
-                    if use_copy:
-                        hyps, _ = model.copy_recognize(
-                            dummy_speech,
-                            dummy_len,
-                            beam_size=beam_size,
-                            context=context_repr,
-                            context_tensor=context_tensor,
-                            copy_threshold=copy_threshold,
-                        )
-                    else:
-                        hyps, _ = model.recognize(
-                            dummy_speech,
-                            dummy_len,
-                            beam_size=beam_size,
-                            context=context_repr,
-                            context_tensor=context_tensor,
-                        )
-                hyp_ids = _trim_ids(hyps[0].tolist(), eos_id)
-                if hyp_ids[: len(committed_ids)] != committed_ids:
-                    hyp_ids = committed_ids + hyp_ids[len(committed_ids) :]
-                scores = collector.get("beam_scores") or []
-                spans_list = collector.get("beam_spans") or []
-                if scores and spans_list:
-                    best_b = max(range(len(scores)), key=scores.__getitem__)
-                    copy_spans = spans_list[best_b]
+        enc_out, enc_mask = model._forward_encoder(
+            speech,
+            lengths,
+            decoding_chunk_size=-1,
+            num_decoding_left_chunks=-1,
+            simulate_streaming=False,
+        )
+        committed_ids = [int(x) for x in ctrl.committed]
+        collector: dict[str, Any] = {}
+        if len(committed_ids) >= enc_out.size(1):
+            hyp_ids = list(committed_ids)
+            copy_spans: list[tuple[int, int]] = []
+        else:
+            with _prefix_forced_hooks(
+                model, enc_out, enc_mask, committed_ids, context_tensor, use_copy, collector
+            ):
+                dummy_speech = enc_out.new_zeros((1, 1, 1))
+                dummy_len = torch.ones(1, dtype=torch.int32, device=device)
+                if use_copy:
+                    hyps, _ = model.copy_recognize(
+                        dummy_speech,
+                        dummy_len,
+                        beam_size=beam_size,
+                        context=context_repr,
+                        context_tensor=context_tensor,
+                        copy_threshold=copy_threshold,
+                    )
                 else:
-                    copy_spans = []
+                    hyps, _ = model.recognize(
+                        dummy_speech,
+                        dummy_len,
+                        beam_size=beam_size,
+                        context=context_repr,
+                        context_tensor=context_tensor,
+                    )
+            hyp_ids = _trim_ids(hyps[0].tolist(), eos_id)
+            if hyp_ids[: len(committed_ids)] != committed_ids:
+                hyp_ids = committed_ids + hyp_ids[len(committed_ids) :]
+            scores = collector.get("beam_scores") or []
+            spans_list = collector.get("beam_spans") or []
+            if scores and spans_list:
+                best_b = max(range(len(scores)), key=scores.__getitem__)
+                copy_spans = spans_list[best_b]
+            else:
+                copy_spans = []
         if device.type == "cuda":
             torch.cuda.synchronize()
         compute_s = (time.perf_counter() - t0) + (feat_sec if idx == 0 else 0.0)
@@ -414,6 +415,7 @@ def main() -> None:
     parser.add_argument("--chunk-ms", type=float, default=2000.0, help="Chunk cadence in ms when --delay-policy != none")
     parser.add_argument("--hold-tokens", type=int, default=3, help="Trailing holdback H for stability_holdback")
     parser.add_argument("--stable-updates", type=int, default=2, help="Consecutive stable updates S for stability_holdback")
+    parser.add_argument("--emit-trace", action="store_true", help="Emit single-flush commit_trace.jsonl in full-utterance mode")
     parser.add_argument("--dither", type=float, default=0.0, help="Fbank dither (0.0 = deterministic)")
     parser.add_argument("--seed", type=int, default=777)
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
@@ -622,6 +624,11 @@ def main() -> None:
                     "first_token_delay_ms": round(per_utt_delay_ms, 3),
                 }
                 append_checkpoint_jsonl(ckpt_jsonl, rec)
+                if args.emit_trace:
+                    append_trace_jsonl(
+                        trace_jsonl,
+                        build_full_utterance_trace(key, text, dur, per_utt_proc),
+                    )
                 done_records[key] = rec
 
     model_label = f"CopyNE (pre-trained {'w/' if args.mode == 'w_hotword' else 'w/o'} hotword)"
@@ -630,6 +637,8 @@ def main() -> None:
             f"CopyNE ({'w/' if args.mode == 'w_hotword' else 'w/o'} hotword, "
             f"S{args.stable_updates}+H{args.hold_tokens} @ {int(args.chunk_ms)}ms)"
         )
+    elif args.emit_trace:
+        model_label = f"CopyNE ({'w/' if args.mode == 'w_hotword' else 'w/o'} hotword, full)"
     run_meta: dict[str, Any] = {
         "model": model_label,
         "mode": args.mode,

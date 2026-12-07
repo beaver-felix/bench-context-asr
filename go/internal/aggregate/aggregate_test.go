@@ -21,48 +21,62 @@ func TestResolveModels(t *testing.T) {
 			want: nil,
 		},
 		{
-			name:     "single model + option",
-			families: []string{"qwen3_asr"},
+			name:     "single copyne + option",
+			families: []string{"copyne"},
 			options:  []string{"w_hotword"},
-			want:     []string{"qwen3_asr_1_7b_w_hotword"},
+			want:     []string{"copyne_w_hotword"},
 		},
 		{
-			name:     "aliases work",
-			families: []string{"qwen3", "doubao-asr"},
-			options:  []string{"wo"},
-			want:     []string{"qwen3_asr_1_7b_wo_hotword", "doubao_asr_wo_hotword"},
-		},
-		{
-			name:     "family only selects both options",
+			name:     "copyne family selects both full options",
 			families: []string{"copyne"},
 			want:     []string{"copyne_wo_hotword", "copyne_w_hotword"},
 		},
 		{
-			name:    "option only selects all streaming online models",
+			name:     "aliases work",
+			families: []string{"zipformer-online", "paraformer_online_transducer"},
+			options:  []string{"streaming"},
+			want:     []string{"zipformer_online_online_mode", "paraformer_online_online_mode"},
+		},
+		{
+			name:    "option online selects native streaming models",
 			options: []string{"online"},
 			want: []string{
 				"zipformer_online_online_mode",
 				"paraformer_online_online_mode",
-				"voxtral_mini_4b_online_mode",
 			},
 		},
 		{
 			name:     "combine runIDs and family+option with order and dedup",
-			runIDs:   []string{"voxtral_mini_4b_offline_mode", "copyne_w_hotword"},
+			runIDs:   []string{"paraformer_online_online_mode", "copyne_w_hotword"},
 			families: []string{"copyne"},
 			options:  []string{"w_hotword"},
-			want:     []string{"copyne_w_hotword", "voxtral_mini_4b_offline_mode"},
+			want:     []string{"copyne_w_hotword", "paraformer_online_online_mode"},
 		},
 		{
-			name:     "incompatible model+option returns error",
+			name:     "incompatible copyne+online returns error",
 			families: []string{"copyne"},
 			options:  []string{"online"},
 			wantErr:  true,
 		},
 		{
-			name:     "unknown model returns error",
-			families: []string{"whisper"},
+			name:     "removed non-streaming model qwen3_asr returns error",
+			families: []string{"qwen3_asr"},
 			wantErr:  true,
+		},
+		{
+			name:     "removed expensive model voxtral returns error",
+			families: []string{"voxtral"},
+			wantErr:  true,
+		},
+		{
+			name:     "removed api model doubao returns error",
+			families: []string{"doubao"},
+			wantErr:  true,
+		},
+		{
+			name:    "removed offline option returns error",
+			options: []string{"offline"},
+			wantErr: true,
 		},
 		{
 			name:    "unknown option returns error",
@@ -95,22 +109,90 @@ func TestResolveModelsDelayedSuite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 9 {
-		t.Fatalf("expected 9 delayed configs, got %d", len(list))
+	if len(list) != 4 {
+		t.Fatalf("expected 4 delayed configs, got %d", len(list))
 	}
-	got, err := aggregate.ResolveModelsForSuite("delayed", nil, []string{"qwen3_asr"}, []string{"w_hotword"})
+	gotCopyNE, err := aggregate.ResolveModelsForSuite("delayed", nil, []string{"copyne"}, []string{"w_hotword"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got, []string{"qwen3_asr_1_7b_w_hotword_delayed"}) {
-		t.Fatalf("unexpected delayed match: %v", got)
+	if !reflect.DeepEqual(gotCopyNE, []string{"copyne_w_hotword_delayed"}) {
+		t.Fatalf("unexpected delayed CopyNE match: %v", gotCopyNE)
 	}
 	gotOnline, err := aggregate.ResolveModelsForSuite("delayed", nil, nil, []string{"online"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantOnline := []string{"zipformer_online_delayed", "paraformer_online_delayed", "voxtral_mini_4b_delayed"}
+	wantOnline := []string{"zipformer_online_delayed", "paraformer_online_delayed"}
 	if !reflect.DeepEqual(gotOnline, wantOnline) {
 		t.Fatalf("unexpected delayed online match: %v != %v", gotOnline, wantOnline)
+	}
+}
+
+func TestResolveModelsAblationSuite(t *testing.T) {
+	list, err := aggregate.ModelsForSuite("ablation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 16 {
+		t.Fatalf("expected 16 stride ablation configs, got %d", len(list))
+	}
+
+	gotAllW, err := aggregate.ResolveModelsFiltered("ablation", nil, []string{"copyne"}, []string{"w_hotword"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAllW := []string{
+		"copyne_w_hotword_160ms",
+		"copyne_w_hotword_500ms",
+		"copyne_w_hotword_2000ms",
+		"copyne_w_hotword_full",
+	}
+	if !reflect.DeepEqual(gotAllW, wantAllW) {
+		t.Fatalf("unexpected ablation w_hotword match: %v != %v", gotAllW, wantAllW)
+	}
+
+	gotZip, err := aggregate.ResolveModelsFiltered("ablation", nil, []string{"zipformer"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantZip := []string{
+		"zipformer_online_160ms",
+		"zipformer_online_500ms",
+		"zipformer_online_2000ms",
+		"zipformer_online_full",
+	}
+	if !reflect.DeepEqual(gotZip, wantZip) {
+		t.Fatalf("unexpected ablation zipformer match: %v != %v", gotZip, wantZip)
+	}
+
+	got160, err := aggregate.ResolveModelsFiltered("ablation", nil, nil, nil, []string{"160"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want160 := []string{
+		"copyne_wo_hotword_160ms",
+		"copyne_w_hotword_160ms",
+		"zipformer_online_160ms",
+		"paraformer_online_160ms",
+	}
+	if !reflect.DeepEqual(got160, want160) {
+		t.Fatalf("unexpected ablation 160ms match: %v != %v", got160, want160)
+	}
+
+	gotParaFull, err := aggregate.ResolveModelsFiltered("ablation", nil, []string{"paraformer"}, []string{"online"}, []string{"2s", "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantParaFull := []string{
+		"paraformer_online_2000ms",
+		"paraformer_online_full",
+	}
+	if !reflect.DeepEqual(gotParaFull, wantParaFull) {
+		t.Fatalf("unexpected ablation paraformer match: %v != %v", gotParaFull, wantParaFull)
+	}
+
+	if _, err := aggregate.ResolveModelsFiltered("ablation", nil, nil, nil, []string{"300ms"}); err == nil {
+		t.Fatalf("expected error for unsupported stride 300ms")
 	}
 }

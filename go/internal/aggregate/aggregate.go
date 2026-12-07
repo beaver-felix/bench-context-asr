@@ -12,22 +12,24 @@ import (
 	"bench-context-asr/internal/metrics"
 )
 
-// ModelSpec describes one benchmark configuration (baseline or generalized delayed).
+// ModelSpec describes one benchmark configuration (baseline, delayed, or CopyNE stride ablation).
 type ModelSpec struct {
 	RunID        string
-	Family       string // copyne | qwen3_asr | zipformer | paraformer | voxtral | doubao
+	Family       string // copyne | zipformer | paraformer
 	DisplayName  string
-	Backend      string // "uv" or "go_doubao"
+	Backend      string // "uv"
 	EnvName      string // uv env name when Backend == "uv"
 	RunnerScript string // relative Python runner path when Backend == "uv"
 	RunnerArgs   []string
-	Mode         string // wo_hotword | w_hotword | offline | online
-	DelayPolicy  string // "" (baseline) | "stability_holdback"
+	Mode         string  // wo_hotword | w_hotword | online
+	DelayPolicy  string  // "" (baseline/full) | "stability_holdback"
+	Stride       string  // "" | "160ms" | "500ms" | "2000ms" | "full"
+	FixedChunkMs float64 // if > 0, overrides --chunk-ms for fixed-stride ablation configs
 	UsesHotwords bool
 	IsStreaming  bool
 }
 
-// BenchmarkModels lists all 12 rows in the exact order of requirement.md.
+// BenchmarkModels lists all 4 baseline configurations (CopyNE full + native streaming models).
 var BenchmarkModels = []ModelSpec{
 	{
 		RunID:        "copyne_wo_hotword",
@@ -38,6 +40,7 @@ var BenchmarkModels = []ModelSpec{
 		RunnerScript: "runners/run_copyne.py",
 		RunnerArgs:   []string{"--mode", "wo_hotword"},
 		Mode:         "wo_hotword",
+		Stride:       "full",
 	},
 	{
 		RunID:        "copyne_w_hotword",
@@ -48,38 +51,8 @@ var BenchmarkModels = []ModelSpec{
 		RunnerScript: "runners/run_copyne.py",
 		RunnerArgs:   []string{"--mode", "w_hotword"},
 		Mode:         "w_hotword",
+		Stride:       "full",
 		UsesHotwords: true,
-	},
-	{
-		RunID:        "qwen3_asr_1_7b_wo_hotword",
-		Family:       "qwen3_asr",
-		DisplayName:  "Qwen3-ASR-1.7B (pre-trained w/o hotword)",
-		Backend:      "uv",
-		EnvName:      "qwen3_asr",
-		RunnerScript: "runners/run_qwen3_asr.py",
-		RunnerArgs:   []string{"--mode", "wo_hotword"},
-		Mode:         "wo_hotword",
-	},
-	{
-		RunID:        "qwen3_asr_1_7b_w_hotword",
-		Family:       "qwen3_asr",
-		DisplayName:  "Qwen3-ASR-1.7B (pre-trained w/ hotword)",
-		Backend:      "uv",
-		EnvName:      "qwen3_asr",
-		RunnerScript: "runners/run_qwen3_asr.py",
-		RunnerArgs:   []string{"--mode", "w_hotword"},
-		Mode:         "w_hotword",
-		UsesHotwords: true,
-	},
-	{
-		RunID:        "zipformer_online_offline_mode",
-		Family:       "zipformer",
-		DisplayName:  "Zipformer-online-transducer (offline pre-trained)",
-		Backend:      "uv",
-		EnvName:      "zipformer",
-		RunnerScript: "runners/run_zipformer.py",
-		RunnerArgs:   []string{"--mode", "offline"},
-		Mode:         "offline",
 	},
 	{
 		RunID:        "zipformer_online_online_mode",
@@ -93,16 +66,6 @@ var BenchmarkModels = []ModelSpec{
 		IsStreaming:  true,
 	},
 	{
-		RunID:        "paraformer_online_offline_mode",
-		Family:       "paraformer",
-		DisplayName:  "Paraformer-online-transducer (offline pre-trained)",
-		Backend:      "uv",
-		EnvName:      "paraformer",
-		RunnerScript: "runners/run_paraformer.py",
-		RunnerArgs:   []string{"--mode", "offline"},
-		Mode:         "offline",
-	},
-	{
 		RunID:        "paraformer_online_online_mode",
 		Family:       "paraformer",
 		DisplayName:  "Paraformer-online-transducer (online pre-trained)",
@@ -113,48 +76,9 @@ var BenchmarkModels = []ModelSpec{
 		Mode:         "online",
 		IsStreaming:  true,
 	},
-	{
-		RunID:        "voxtral_mini_4b_offline_mode",
-		Family:       "voxtral",
-		DisplayName:  "Voxtral-Mini-4B-Realtime (offline pre-trained)",
-		Backend:      "uv",
-		EnvName:      "voxtral",
-		RunnerScript: "runners/run_voxtral.py",
-		RunnerArgs:   []string{"--mode", "offline"},
-		Mode:         "offline",
-	},
-	{
-		RunID:        "voxtral_mini_4b_online_mode",
-		Family:       "voxtral",
-		DisplayName:  "Voxtral-Mini-4B-Realtime (online pre-trained)",
-		Backend:      "uv",
-		EnvName:      "voxtral",
-		RunnerScript: "runners/run_voxtral.py",
-		RunnerArgs:   []string{"--mode", "online"},
-		Mode:         "online",
-		IsStreaming:  true,
-	},
-	{
-		RunID:        "doubao_asr_wo_hotword",
-		Family:       "doubao",
-		DisplayName:  "Doubao-ASR (w/o hotword)",
-		Backend:      "go_doubao",
-		EnvName:      "native-go",
-		Mode:         "wo_hotword",
-		UsesHotwords: false,
-	},
-	{
-		RunID:        "doubao_asr_w_hotword",
-		Family:       "doubao",
-		DisplayName:  "Doubao-ASR (w/ hotword)",
-		Backend:      "go_doubao",
-		EnvName:      "native-go",
-		Mode:         "w_hotword",
-		UsesHotwords: true,
-	},
 }
 
-// DelayedBenchmarkModels lists all 9 generalized delayed configurations (Stability S=2 + Holdback H=3 @ 2000ms).
+// DelayedBenchmarkModels lists all 4 generalized delayed configurations (Stability S=2 + Holdback H=3 @ 2000ms).
 var DelayedBenchmarkModels = []ModelSpec{
 	{
 		RunID:        "copyne_wo_hotword_delayed",
@@ -166,6 +90,7 @@ var DelayedBenchmarkModels = []ModelSpec{
 		RunnerArgs:   []string{"--mode", "wo_hotword"},
 		Mode:         "wo_hotword",
 		DelayPolicy:  "stability_holdback",
+		Stride:       "2000ms",
 	},
 	{
 		RunID:        "copyne_w_hotword_delayed",
@@ -177,29 +102,7 @@ var DelayedBenchmarkModels = []ModelSpec{
 		RunnerArgs:   []string{"--mode", "w_hotword"},
 		Mode:         "w_hotword",
 		DelayPolicy:  "stability_holdback",
-		UsesHotwords: true,
-	},
-	{
-		RunID:        "qwen3_asr_1_7b_wo_hotword_delayed",
-		Family:       "qwen3_asr",
-		DisplayName:  "Qwen3-ASR-1.7B (w/o hotword, S2+H3 @ 2000ms)",
-		Backend:      "uv",
-		EnvName:      "qwen3_asr",
-		RunnerScript: "runners/run_qwen3_asr.py",
-		RunnerArgs:   []string{"--mode", "wo_hotword"},
-		Mode:         "wo_hotword",
-		DelayPolicy:  "stability_holdback",
-	},
-	{
-		RunID:        "qwen3_asr_1_7b_w_hotword_delayed",
-		Family:       "qwen3_asr",
-		DisplayName:  "Qwen3-ASR-1.7B (w/ hotword, S2+H3 @ 2000ms)",
-		Backend:      "uv",
-		EnvName:      "qwen3_asr",
-		RunnerScript: "runners/run_qwen3_asr.py",
-		RunnerArgs:   []string{"--mode", "w_hotword"},
-		Mode:         "w_hotword",
-		DelayPolicy:  "stability_holdback",
+		Stride:       "2000ms",
 		UsesHotwords: true,
 	},
 	{
@@ -212,6 +115,7 @@ var DelayedBenchmarkModels = []ModelSpec{
 		RunnerArgs:   []string{"--mode", "online"},
 		Mode:         "online",
 		DelayPolicy:  "stability_holdback",
+		Stride:       "2000ms",
 		IsStreaming:  true,
 	},
 	{
@@ -224,40 +128,229 @@ var DelayedBenchmarkModels = []ModelSpec{
 		RunnerArgs:   []string{"--mode", "online"},
 		Mode:         "online",
 		DelayPolicy:  "stability_holdback",
+		Stride:       "2000ms",
 		IsStreaming:  true,
 	},
+}
+
+// AblationBenchmarkModels lists all 16 stride ablation configs across CopyNE, Zipformer, and Paraformer
+// (160ms, 500ms, 2000ms with Stability S=2 + Holdback H=3, plus full utterance flush).
+var AblationBenchmarkModels = []ModelSpec{
 	{
-		RunID:        "voxtral_mini_4b_delayed",
-		Family:       "voxtral",
-		DisplayName:  "Voxtral-Mini-4B-Realtime (S2+H3 @ 2000ms)",
+		RunID:        "copyne_wo_hotword_160ms",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/o hotword, S2+H3 @ 160ms)",
 		Backend:      "uv",
-		EnvName:      "voxtral",
-		RunnerScript: "runners/run_voxtral.py",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "wo_hotword"},
+		Mode:         "wo_hotword",
+		DelayPolicy:  "stability_holdback",
+		Stride:       "160ms",
+		FixedChunkMs: 160.0,
+	},
+	{
+		RunID:        "copyne_wo_hotword_500ms",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/o hotword, S2+H3 @ 500ms)",
+		Backend:      "uv",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "wo_hotword"},
+		Mode:         "wo_hotword",
+		DelayPolicy:  "stability_holdback",
+		Stride:       "500ms",
+		FixedChunkMs: 500.0,
+	},
+	{
+		RunID:        "copyne_wo_hotword_2000ms",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/o hotword, S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "wo_hotword"},
+		Mode:         "wo_hotword",
+		DelayPolicy:  "stability_holdback",
+		Stride:       "2000ms",
+		FixedChunkMs: 2000.0,
+	},
+	{
+		RunID:        "copyne_wo_hotword_full",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/o hotword, full)",
+		Backend:      "uv",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "wo_hotword", "--emit-trace"},
+		Mode:         "wo_hotword",
+		Stride:       "full",
+	},
+	{
+		RunID:        "copyne_w_hotword_160ms",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/ hotword, S2+H3 @ 160ms)",
+		Backend:      "uv",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "w_hotword"},
+		Mode:         "w_hotword",
+		DelayPolicy:  "stability_holdback",
+		Stride:       "160ms",
+		FixedChunkMs: 160.0,
+		UsesHotwords: true,
+	},
+	{
+		RunID:        "copyne_w_hotword_500ms",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/ hotword, S2+H3 @ 500ms)",
+		Backend:      "uv",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "w_hotword"},
+		Mode:         "w_hotword",
+		DelayPolicy:  "stability_holdback",
+		Stride:       "500ms",
+		FixedChunkMs: 500.0,
+		UsesHotwords: true,
+	},
+	{
+		RunID:        "copyne_w_hotword_2000ms",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/ hotword, S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "w_hotword"},
+		Mode:         "w_hotword",
+		DelayPolicy:  "stability_holdback",
+		Stride:       "2000ms",
+		FixedChunkMs: 2000.0,
+		UsesHotwords: true,
+	},
+	{
+		RunID:        "copyne_w_hotword_full",
+		Family:       "copyne",
+		DisplayName:  "CopyNE (w/ hotword, full)",
+		Backend:      "uv",
+		EnvName:      "copyne",
+		RunnerScript: "runners/run_copyne.py",
+		RunnerArgs:   []string{"--mode", "w_hotword", "--emit-trace"},
+		Mode:         "w_hotword",
+		Stride:       "full",
+		UsesHotwords: true,
+	},
+	{
+		RunID:        "zipformer_online_160ms",
+		Family:       "zipformer",
+		DisplayName:  "Zipformer-online-transducer (S2+H3 @ 160ms)",
+		Backend:      "uv",
+		EnvName:      "zipformer",
+		RunnerScript: "runners/run_zipformer.py",
 		RunnerArgs:   []string{"--mode", "online"},
 		Mode:         "online",
 		DelayPolicy:  "stability_holdback",
+		Stride:       "160ms",
+		FixedChunkMs: 160.0,
 		IsStreaming:  true,
 	},
 	{
-		RunID:        "doubao_asr_wo_hotword_delayed",
-		Family:       "doubao",
-		DisplayName:  "Doubao-ASR (w/o hotword, S2+H3 @ 2000ms)",
-		Backend:      "go_doubao",
-		EnvName:      "native-go",
-		Mode:         "wo_hotword",
+		RunID:        "zipformer_online_500ms",
+		Family:       "zipformer",
+		DisplayName:  "Zipformer-online-transducer (S2+H3 @ 500ms)",
+		Backend:      "uv",
+		EnvName:      "zipformer",
+		RunnerScript: "runners/run_zipformer.py",
+		RunnerArgs:   []string{"--mode", "online"},
+		Mode:         "online",
 		DelayPolicy:  "stability_holdback",
-		UsesHotwords: false,
+		Stride:       "500ms",
+		FixedChunkMs: 500.0,
+		IsStreaming:  true,
 	},
 	{
-		RunID:        "doubao_asr_w_hotword_delayed",
-		Family:       "doubao",
-		DisplayName:  "Doubao-ASR (w/ hotword, S2+H3 @ 2000ms)",
-		Backend:      "go_doubao",
-		EnvName:      "native-go",
-		Mode:         "w_hotword",
+		RunID:        "zipformer_online_2000ms",
+		Family:       "zipformer",
+		DisplayName:  "Zipformer-online-transducer (S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "zipformer",
+		RunnerScript: "runners/run_zipformer.py",
+		RunnerArgs:   []string{"--mode", "online"},
+		Mode:         "online",
 		DelayPolicy:  "stability_holdback",
-		UsesHotwords: true,
+		Stride:       "2000ms",
+		FixedChunkMs: 2000.0,
+		IsStreaming:  true,
 	},
+	{
+		RunID:        "zipformer_online_full",
+		Family:       "zipformer",
+		DisplayName:  "Zipformer-online-transducer (full)",
+		Backend:      "uv",
+		EnvName:      "zipformer",
+		RunnerScript: "runners/run_zipformer.py",
+		RunnerArgs:   []string{"--mode", "online", "--delay-policy", "full"},
+		Mode:         "online",
+		Stride:       "full",
+	},
+	{
+		RunID:        "paraformer_online_160ms",
+		Family:       "paraformer",
+		DisplayName:  "Paraformer-online-transducer (S2+H3 @ 160ms)",
+		Backend:      "uv",
+		EnvName:      "paraformer",
+		RunnerScript: "runners/run_paraformer.py",
+		RunnerArgs:   []string{"--mode", "online"},
+		Mode:         "online",
+		DelayPolicy:  "stability_holdback",
+		Stride:       "160ms",
+		FixedChunkMs: 160.0,
+		IsStreaming:  true,
+	},
+	{
+		RunID:        "paraformer_online_500ms",
+		Family:       "paraformer",
+		DisplayName:  "Paraformer-online-transducer (S2+H3 @ 500ms)",
+		Backend:      "uv",
+		EnvName:      "paraformer",
+		RunnerScript: "runners/run_paraformer.py",
+		RunnerArgs:   []string{"--mode", "online"},
+		Mode:         "online",
+		DelayPolicy:  "stability_holdback",
+		Stride:       "500ms",
+		FixedChunkMs: 500.0,
+		IsStreaming:  true,
+	},
+	{
+		RunID:        "paraformer_online_2000ms",
+		Family:       "paraformer",
+		DisplayName:  "Paraformer-online-transducer (S2+H3 @ 2000ms)",
+		Backend:      "uv",
+		EnvName:      "paraformer",
+		RunnerScript: "runners/run_paraformer.py",
+		RunnerArgs:   []string{"--mode", "online"},
+		Mode:         "online",
+		DelayPolicy:  "stability_holdback",
+		Stride:       "2000ms",
+		FixedChunkMs: 2000.0,
+		IsStreaming:  true,
+	},
+	{
+		RunID:        "paraformer_online_full",
+		Family:       "paraformer",
+		DisplayName:  "Paraformer-online-transducer (full)",
+		Backend:      "uv",
+		EnvName:      "paraformer",
+		RunnerScript: "runners/run_paraformer.py",
+		RunnerArgs:   []string{"--mode", "online", "--delay-policy", "full"},
+		Mode:         "online",
+		Stride:       "full",
+	},
+}
+
+func IsDelaySuite(suite string) bool {
+	s := strings.ToLower(strings.TrimSpace(suite))
+	return s == "delayed" || s == "ablation" || s == "copyne_ablation" || s == "stride_ablation"
 }
 
 func ModelsForSuite(suite string) ([]ModelSpec, error) {
@@ -266,16 +359,20 @@ func ModelsForSuite(suite string) ([]ModelSpec, error) {
 		return BenchmarkModels, nil
 	case "delayed":
 		return DelayedBenchmarkModels, nil
+	case "ablation", "copyne_ablation", "stride_ablation":
+		return AblationBenchmarkModels, nil
 	default:
-		return nil, fmt.Errorf("unknown suite %q (valid: baseline, delayed)", suite)
+		return nil, fmt.Errorf("unknown suite %q (valid: baseline, delayed, ablation)", suite)
 	}
 }
 
 func FindModel(runID string) (ModelSpec, bool) {
-	if m, ok := FindModelInSuite("baseline", runID); ok {
-		return m, true
+	for _, s := range []string{"baseline", "delayed", "ablation"} {
+		if m, ok := FindModelInSuite(s, runID); ok {
+			return m, true
+		}
 	}
-	return FindModelInSuite("delayed", runID)
+	return ModelSpec{}, false
 }
 
 func FindModelInSuite(suite, runID string) (ModelSpec, bool) {
@@ -301,16 +398,10 @@ func canonicalFamily(raw string) (string, bool) {
 	switch normalizeKey(raw) {
 	case "copyne":
 		return "copyne", true
-	case "qwen3_asr", "qwen3", "qwen", "qwen3_asr_1_7b":
-		return "qwen3_asr", true
 	case "zipformer", "zipformer_online", "zipformer_online_transducer":
 		return "zipformer", true
 	case "paraformer", "paraformer_online", "paraformer_online_transducer":
 		return "paraformer", true
-	case "voxtral", "voxtral_mini_4b", "voxtral_realtime", "voxtral_mini_4b_realtime":
-		return "voxtral", true
-	case "doubao", "doubao_asr":
-		return "doubao", true
 	default:
 		return "", false
 	}
@@ -322,10 +413,23 @@ func canonicalOption(raw string) (string, bool) {
 		return "wo_hotword", true
 	case "w_hotword", "w", "hotword", "with_hotword":
 		return "w_hotword", true
-	case "offline", "offline_mode":
-		return "offline", true
 	case "online", "online_mode", "streaming":
 		return "online", true
+	default:
+		return "", false
+	}
+}
+
+func canonicalStride(raw string) (string, bool) {
+	switch normalizeKey(raw) {
+	case "160", "160ms":
+		return "160ms", true
+	case "500", "500ms":
+		return "500ms", true
+	case "2000", "2000ms", "2s":
+		return "2000ms", true
+	case "full", "full_utt", "utterance":
+		return "full", true
 	default:
 		return "", false
 	}
@@ -334,16 +438,21 @@ func canonicalOption(raw string) (string, bool) {
 // ResolveModels resolves explicit run_ids (--models) and/or family+option filters (--model, --option)
 // against the baseline suite.
 func ResolveModels(runIDs, families, options []string) ([]string, error) {
-	return ResolveModelsForSuite("baseline", runIDs, families, options)
+	return ResolveModelsFiltered("baseline", runIDs, families, options, nil)
 }
 
-// ResolveModelsForSuite resolves filters against either "baseline" or "delayed" suite.
+// ResolveModelsForSuite resolves filters against a suite ("baseline", "delayed", or "ablation").
 func ResolveModelsForSuite(suite string, runIDs, families, options []string) ([]string, error) {
+	return ResolveModelsFiltered(suite, runIDs, families, options, nil)
+}
+
+// ResolveModelsFiltered resolves explicit run_ids and/or family, option, and stride filters.
+func ResolveModelsFiltered(suite string, runIDs, families, options, strides []string) ([]string, error) {
 	catalog, err := ModelsForSuite(suite)
 	if err != nil {
 		return nil, err
 	}
-	if len(runIDs) == 0 && len(families) == 0 && len(options) == 0 {
+	if len(runIDs) == 0 && len(families) == 0 && len(options) == 0 && len(strides) == 0 {
 		return nil, nil
 	}
 
@@ -356,12 +465,12 @@ func ResolveModelsForSuite(suite string, runIDs, families, options []string) ([]
 		selected[spec.RunID] = true
 	}
 
-	if len(families) > 0 || len(options) > 0 {
+	if len(families) > 0 || len(options) > 0 || len(strides) > 0 {
 		famSet := make(map[string]bool, len(families))
 		for _, f := range families {
 			cf, ok := canonicalFamily(f)
 			if !ok {
-				return nil, fmt.Errorf("unknown --model %q (valid: copyne, qwen3_asr, zipformer, paraformer, voxtral, doubao)", f)
+				return nil, fmt.Errorf("unknown --model %q (valid: copyne, zipformer, paraformer)", f)
 			}
 			famSet[cf] = true
 		}
@@ -369,9 +478,17 @@ func ResolveModelsForSuite(suite string, runIDs, families, options []string) ([]
 		for _, o := range options {
 			co, ok := canonicalOption(o)
 			if !ok {
-				return nil, fmt.Errorf("unknown --option %q (valid: wo_hotword, w_hotword, offline, online)", o)
+				return nil, fmt.Errorf("unknown --option %q (valid: wo_hotword, w_hotword, online)", o)
 			}
 			optSet[co] = true
+		}
+		strideSet := make(map[string]bool, len(strides))
+		for _, st := range strides {
+			cs, ok := canonicalStride(st)
+			if !ok {
+				return nil, fmt.Errorf("unknown --stride %q (valid: 160ms, 500ms, 2000ms, full)", st)
+			}
+			strideSet[cs] = true
 		}
 
 		matched := 0
@@ -382,11 +499,14 @@ func ResolveModelsForSuite(suite string, runIDs, families, options []string) ([]
 			if len(optSet) > 0 && !optSet[spec.Mode] {
 				continue
 			}
+			if len(strideSet) > 0 && !strideSet[spec.Stride] {
+				continue
+			}
 			selected[spec.RunID] = true
 			matched++
 		}
 		if matched == 0 {
-			return nil, fmt.Errorf("no %s configuration matches --model=%v --option=%v (run `bench-asr list-models --suite %s`)", suite, families, options, suite)
+			return nil, fmt.Errorf("no %s configuration matches --model=%v --option=%v --stride=%v (run `bench-asr list-models --suite %s`)", suite, families, options, strides, suite)
 		}
 	}
 
@@ -717,7 +837,7 @@ func SaveSummaryArtifactsForSuite(suite, resultsSplitDir string) (SummaryArtifac
 	}
 	rows := BuildSummaryRowsForSuite(suite, resultsSplitDir)
 
-	hasDelay := strings.EqualFold(strings.TrimSpace(suite), "delayed")
+	hasDelay := IsDelaySuite(suite)
 	if !hasDelay {
 		for _, r := range rows {
 			if r.AlgoCommitLagMeanMs != nil || r.MeanRevisions != nil {
@@ -727,9 +847,12 @@ func SaveSummaryArtifactsForSuite(suite, resultsSplitDir string) (SummaryArtifac
 		}
 	}
 
-	title := "# Contextual & Streaming ASR Benchmark Results\n\n"
-	if strings.EqualFold(strings.TrimSpace(suite), "delayed") {
-		title = "# Generalized Delayed ASR Benchmark Results (Stability S=2 + Holdback H=3 @ 2000ms)\n\n"
+	title := "# Streaming & CopyNE ASR Benchmark Results\n\n"
+	switch strings.ToLower(strings.TrimSpace(suite)) {
+	case "delayed":
+		title = "# Generalized Delayed Streaming ASR Benchmark Results (Stability S=2 + Holdback H=3 @ 2000ms)\n\n"
+	case "ablation", "copyne_ablation", "stride_ablation":
+		title = "# Stride Ablation Results (CopyNE / Zipformer / Paraformer @ 160ms, 500ms, 2000ms, full)\n\n"
 	}
 	fullMD := title +
 		"## Primary Benchmark Table\n\n" +
@@ -744,14 +867,29 @@ func SaveSummaryArtifactsForSuite(suite, resultsSplitDir string) (SummaryArtifac
 	mdPath := filepath.Join(resultsSplitDir, "summary.md")
 	csvPath := filepath.Join(resultsSplitDir, "summary.csv")
 	jsonPath := filepath.Join(resultsSplitDir, "summary.json")
+	pidSuffix := fmt.Sprintf(".%d.tmp", os.Getpid())
 
-	if err := os.WriteFile(mdPath, []byte(fullMD), 0o644); err != nil {
+	mdTmp := mdPath + pidSuffix
+	if err := os.WriteFile(mdTmp, []byte(fullMD), 0o644); err != nil {
 		return SummaryArtifacts{}, err
 	}
-	if err := writeSummaryCSV(csvPath, rows); err != nil {
+	if err := os.Rename(mdTmp, mdPath); err != nil {
 		return SummaryArtifacts{}, err
 	}
-	if err := iox.WriteJSON(jsonPath, rows); err != nil {
+
+	csvTmp := csvPath + pidSuffix
+	if err := writeSummaryCSV(csvTmp, rows); err != nil {
+		return SummaryArtifacts{}, err
+	}
+	if err := os.Rename(csvTmp, csvPath); err != nil {
+		return SummaryArtifacts{}, err
+	}
+
+	jsonTmp := jsonPath + pidSuffix
+	if err := iox.WriteJSON(jsonTmp, rows); err != nil {
+		return SummaryArtifacts{}, err
+	}
+	if err := os.Rename(jsonTmp, jsonPath); err != nil {
 		return SummaryArtifacts{}, err
 	}
 	return SummaryArtifacts{

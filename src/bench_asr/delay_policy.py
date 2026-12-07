@@ -24,13 +24,14 @@ def chunk_endpoints_samples(
     total_samples: int,
     sample_rate: int = 16000,
     chunk_ms: float = 2000.0,
-    min_chunk_ms: float = 400.0,
+    min_chunk_ms: float | None = None,
 ) -> list[int]:
     """Return strictly increasing cumulative sample endpoints ending at `total_samples`."""
     if total_samples <= 0:
         return []
+    eff_min_ms = min(400.0, chunk_ms) if min_chunk_ms is None else min_chunk_ms
     step = max(1, int(round(sample_rate * (chunk_ms / 1000.0))))
-    min_samples = max(1, int(round(sample_rate * (min_chunk_ms / 1000.0))))
+    min_samples = max(1, int(round(sample_rate * (eff_min_ms / 1000.0))))
     points: list[int] = []
     pos = step
     while pos < total_samples:
@@ -47,11 +48,20 @@ def chunk_endpoints_fbank(
     frame_shift_ms: float = 10.0,
     frame_length_ms: float = 25.0,
     chunk_ms: float = 2000.0,
-    min_frames: int = 40,
+    min_frames: int | None = None,
 ) -> list[int]:
-    """Return strictly increasing cumulative fbank frame endpoints matching CopyNE delay-ablation."""
+    """Return strictly increasing cumulative fbank frame endpoints for CopyNE stride replay.
+
+    When `min_frames` is None:
+      - Uses 40 frames for chunk_ms >= 415ms (exact parity with 500ms / 2000ms runs).
+      - Uses max(7, floor((chunk_ms - frame_length_ms) / frame_shift_ms) + 1) for short strides
+        like 160ms (14 frames >= 7-frame Conv2dSubsampling4 minimum).
+    """
     if total_frames <= 0:
         return []
+    if min_frames is None:
+        first_n = int(math.floor((chunk_ms - frame_length_ms) / frame_shift_ms)) + 1
+        min_frames = min(40, max(7, first_n))
     duration_ms = (total_frames - 1) * frame_shift_ms + frame_length_ms
     points: list[int] = []
     t_ms = chunk_ms
@@ -68,12 +78,12 @@ def chunk_endpoints_fbank(
 
 
 def reconcile_monotonic_prefix(committed: str, current_text: str) -> str:
-    """Ensure a model's streaming hypothesis respects an already-committed immutable prefix.
+    """Ensure a streaming hypothesis respects an already-committed immutable prefix.
 
-    Prefix-forced models (CopyNE, Qwen3-ASR) already guarantee `current_text.startswith(committed)`.
-    For native streaming decoders (sherpa-onnx, Voxtral) or API models where a rare boundary
+    Prefix-forced models (CopyNE) already guarantee `current_text.startswith(committed)`.
+    For native streaming decoders (sherpa-onnx Zipformer / Paraformer) where a rare boundary
     revision could alter a previously committed character, keep `committed` immutable and attach
-    the longest matching suffix from `current_text`.
+    the remaining suffix from `current_text`.
     """
     if not committed or current_text.startswith(committed):
         return current_text
@@ -254,6 +264,59 @@ class StabilityHoldbackController:
             "commits": self.commits,
             "chunks": self.chunks,
         }
+
+
+def build_full_utterance_trace(
+    key: str,
+    prediction: str,
+    duration_s: float,
+    compute_s: float,
+) -> dict[str, Any]:
+    """Build a single final-flush commit_trace record for full-utterance (`full` stride) ablation."""
+    dur = float(duration_s)
+    comp = float(compute_s)
+    wall_done = dur + comp
+    n_chars = len(prediction)
+    commits = []
+    if n_chars > 0:
+        commits.append(
+            {
+                "received_s": round(dur, 6),
+                "wall_commit_s": round(wall_done, 6),
+                "unit_start": 0,
+                "unit_end": n_chars,
+                "char_start": 0,
+                "char_end": n_chars,
+                "text": prediction,
+                "is_final": True,
+            }
+        )
+    return {
+        "key": key,
+        "prediction": prediction,
+        "duration_s": round(dur, 6),
+        "chunk_ms": 0.0,
+        "hold_tokens": 0,
+        "stable_updates": 1,
+        "n_chunks": 1,
+        "revised_tokens": 0,
+        "final_flush_chars": n_chars,
+        "total_committed_chars": n_chars,
+        "final_flush_ratio": 1.0 if n_chars > 0 else 0.0,
+        "commits": commits,
+        "chunks": [
+            {
+                "received_s": round(dur, 6),
+                "compute_s": round(comp, 6),
+                "wall_done_s": round(wall_done, 6),
+                "committed_before": 0,
+                "committed_after": n_chars,
+                "hyp_len": n_chars,
+                "revised_tokens": 0,
+                "final_chunk": True,
+            }
+        ],
+    }
 
 
 def append_trace_jsonl(path: Path, record: dict[str, Any]) -> None:

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -12,7 +11,6 @@ import (
 	"syscall"
 
 	"bench-context-asr/internal/aggregate"
-	"bench-context-asr/internal/doubao"
 	"bench-context-asr/internal/iox"
 	"bench-context-asr/internal/metrics"
 	"bench-context-asr/internal/orchestrator"
@@ -35,15 +33,14 @@ func detectRepoRoot() string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `bench-asr — High-performance static Go CLI for Contextual & Streaming ASR Benchmark
+	fmt.Fprintln(os.Stderr, `bench-asr — High-performance static Go CLI for Streaming ASR Benchmark
 
 Subcommands:
-  run              Run selected or all 12 benchmark configurations, evaluate, and render tables
+  run              Run selected or all self-hosted streaming benchmark configurations, evaluate, and render tables
   eval             Evaluate a single run dir (.asr) or aggregate a full results split dir
-  doubao           Run Volcengine Doubao Seed-ASR 2.0 inference natively in Go
-  list-models      List all 12 benchmark model run_ids and backends
+  list-models      List all streaming benchmark model run_ids and backends
   change-wav-path  Rewrite dataset JSONL wav paths (drop-in Go replacement for scripts/change_wav_path.py)
-  json-to-text     Convert dataset JSONL to CopyNE '<key> <txt>' text format
+  json-to-text     Convert dataset JSONL to '<key> <txt>' text format
 
 Run 'bench-asr <subcommand> -h' for flags.`)
 }
@@ -80,7 +77,7 @@ func main() {
 	switch sub {
 	case "list-models":
 		fs := flag.NewFlagSet("list-models", flag.ExitOnError)
-		suite := fs.String("suite", "baseline", "Suite: baseline (12 configs) | delayed (9 S2+H3 @ 2000ms configs)")
+		suite := fs.String("suite", "baseline", "Suite: baseline (4 configs) | delayed (4 @ 2000ms) | ablation (16 configs: CopyNE/Zipformer/Paraformer x 160ms/500ms/2000ms/full)")
 		_ = fs.Parse(os.Args[2:])
 		list, err := aggregate.ModelsForSuite(*suite)
 		if err != nil {
@@ -88,7 +85,12 @@ func main() {
 			os.Exit(1)
 		}
 		for _, m := range list {
-			fmt.Printf("%-36s | model=%-10s | option=%-10s | env=%-10s | %s\n", m.RunID, m.Family, m.Mode, m.EnvName, m.DisplayName)
+			strideCol := m.Stride
+			if strideCol == "" {
+				strideCol = "native"
+			}
+			fmt.Printf("%-32s | model=%-10s | option=%-10s | stride=%-6s | env=%-10s | %s\n",
+				m.RunID, m.Family, m.Mode, strideCol, m.EnvName, m.DisplayName)
 		}
 
 	case "run":
@@ -96,15 +98,17 @@ func main() {
 		var models stringList
 		var modelFamilies stringList
 		var modelOptions stringList
-		suite := fs.String("suite", "baseline", "Suite: baseline | delayed (generalized Stability+Holdback)")
+		var modelStrides stringList
+		suite := fs.String("suite", "baseline", "Suite: baseline | delayed | ablation (CopyNE/Zipformer/Paraformer x 160ms/500ms/2000ms/full)")
 		dataset := fs.String("dataset", filepath.Join(repoRoot, "data_to_upload/aishell_dataset/test-ne.json"), "Dataset JSONL")
 		neVocab := fs.String("ne-vocab", filepath.Join(repoRoot, "data_to_upload/aishell_vocab/test_ne.vocab"), "NE vocabulary JSON")
 		timestampsPath := fs.String("timestamps", "", "Optional shared reference char timestamps JSON (auto-detected if next to dataset)")
 		wavRoot := fs.String("wav-root", "", "Optional audio root dir")
 		resultsRoot := fs.String("results-root", filepath.Join(repoRoot, "results"), "Base results output dir")
 		fs.Var(&models, "models", "Comma-separated or repeated exact run_ids (default: all in suite)")
-		fs.Var(&modelFamilies, "model", "Model family filter: copyne, qwen3_asr, zipformer, paraformer, voxtral, doubao (comma-separated or repeated)")
-		fs.Var(&modelOptions, "option", "Option/mode filter: wo_hotword, w_hotword, offline, online (comma-separated or repeated)")
+		fs.Var(&modelFamilies, "model", "Model family filter: copyne, zipformer, paraformer (comma-separated or repeated)")
+		fs.Var(&modelOptions, "option", "Option/mode filter: wo_hotword, w_hotword, online (comma-separated or repeated)")
+		fs.Var(&modelStrides, "stride", "Stride filter (for --suite ablation): 160ms, 500ms, 2000ms, full (comma-separated or repeated)")
 		skipInf := fs.Bool("skip-inference", false, "Only run evaluation and summary aggregation")
 		contErr := fs.Bool("continue-on-error", false, "Continue remaining models on error")
 		maxSamples := fs.Int("max-samples", 0, "Limit utterances for smoke testing (0 = all)")
@@ -113,17 +117,12 @@ func main() {
 		caseSens := fs.Bool("case-sensitive", false, "Case-sensitive ASCII evaluation")
 		minNELen := fs.Int("min-ne-len", 1, "Minimum NE char length to evaluate")
 		copyneCkpt := fs.String("copyne-checkpoint", "", "Explicit CopyNE checkpoint path")
-		copyneBS := fs.Int("copyne-batch-size", 1, "CopyNE batch size")
-		qwenBS := fs.Int("qwen-batch-size", 1, "Qwen3-ASR batch size")
-		voxtralBS := fs.Int("voxtral-batch-size", 1, "Voxtral offline batch size")
-		useKernels := fs.Bool("use-kernels", false, "Enable Transformers Hub kernels for Qwen3-ASR / Voxtral")
+		copyneBS := fs.Int("copyne-batch-size", 1, "CopyNE full-utterance batch size")
 		sherpaThreads := fs.Int("sherpa-threads", 4, "sherpa-onnx CPU threads")
-		chunkMs := fs.Float64("chunk-ms", 0.0, "Streaming/commit chunk size in ms (default: 160 for baseline, 2000 for delayed)")
-		holdTokens := fs.Int("hold-tokens", 3, "Trailing holdback H for --suite delayed")
-		stableUpdates := fs.Int("stable-updates", 2, "Consecutive stable updates S for --suite delayed")
+		chunkMs := fs.Float64("chunk-ms", 0.0, "Streaming/commit chunk size in ms (default: 160 for baseline, 2000 for delayed; fixed per config in ablation)")
+		holdTokens := fs.Int("hold-tokens", 3, "Trailing holdback H for --suite delayed / ablation")
+		stableUpdates := fs.Int("stable-updates", 2, "Consecutive stable updates S for --suite delayed / ablation")
 		paraQuant := fs.String("paraformer-quant", "fp32", "Paraformer ONNX precision: fp32 | int8")
-		doubaoTier := fs.String("doubao-tier", "express", "Doubao tier: express | standard")
-		doubaoConc := fs.Int("doubao-concurrency", 4, "Doubao concurrent requests")
 		_ = fs.Parse(os.Args[2:])
 
 		// Also allow extra positional model IDs after flags if user writes `--models a b`
@@ -133,47 +132,42 @@ func main() {
 
 		resolvedChunkMs := *chunkMs
 		if resolvedChunkMs <= 0 {
-			if strings.EqualFold(strings.TrimSpace(*suite), "delayed") {
+			if aggregate.IsDelaySuite(*suite) {
 				resolvedChunkMs = 2000.0
 			} else {
 				resolvedChunkMs = 160.0
 			}
 		}
 
-		resolvedModels, err := aggregate.ResolveModelsForSuite(*suite, models, modelFamilies, modelOptions)
+		resolvedModels, err := aggregate.ResolveModelsFiltered(*suite, models, modelFamilies, modelOptions, modelStrides)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[bench] invalid selection: %v\n", err)
 			os.Exit(1)
 		}
 
 		cfg := orchestrator.Config{
-			RepoRoot:          repoRoot,
-			Suite:             *suite,
-			DatasetPath:       *dataset,
-			NEVocabPath:       *neVocab,
-			TimestampsPath:    *timestampsPath,
-			WavRoot:           *wavRoot,
-			ResultsRoot:       *resultsRoot,
-			ModelIDs:          resolvedModels,
-			SkipInference:     *skipInf,
-			ContinueOnError:   *contErr,
-			MaxSamples:        *maxSamples,
-			NoResume:          *noResume,
-			NormalizeNumbers:  !*noNormNum,
-			CaseSensitive:     *caseSens,
-			MinNELen:          *minNELen,
-			CopyNECheckpoint:  *copyneCkpt,
-			CopyNEBatchSize:   *copyneBS,
-			QwenBatchSize:     *qwenBS,
-			VoxtralBatchSize:  *voxtralBS,
-			UseKernels:        *useKernels,
-			SherpaThreads:     *sherpaThreads,
-			ChunkMs:           resolvedChunkMs,
-			HoldTokens:        *holdTokens,
-			StableUpdates:     *stableUpdates,
-			ParaformerQuant:   *paraQuant,
-			DoubaoTier:        *doubaoTier,
-			DoubaoConcurrency: *doubaoConc,
+			RepoRoot:         repoRoot,
+			Suite:            *suite,
+			DatasetPath:      *dataset,
+			NEVocabPath:      *neVocab,
+			TimestampsPath:   *timestampsPath,
+			WavRoot:          *wavRoot,
+			ResultsRoot:      *resultsRoot,
+			ModelIDs:         resolvedModels,
+			SkipInference:    *skipInf,
+			ContinueOnError:  *contErr,
+			MaxSamples:       *maxSamples,
+			NoResume:         *noResume,
+			NormalizeNumbers: !*noNormNum,
+			CaseSensitive:    *caseSens,
+			MinNELen:         *minNELen,
+			CopyNECheckpoint: *copyneCkpt,
+			CopyNEBatchSize:  *copyneBS,
+			SherpaThreads:    *sherpaThreads,
+			ChunkMs:          resolvedChunkMs,
+			HoldTokens:       *holdTokens,
+			StableUpdates:    *stableUpdates,
+			ParaformerQuant:  *paraQuant,
 		}
 		if err := orchestrator.RunBenchmark(ctx, cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "[bench] fatal: %v\n", err)
@@ -182,7 +176,7 @@ func main() {
 
 	case "eval":
 		fs := flag.NewFlagSet("eval", flag.ExitOnError)
-		suite := fs.String("suite", "baseline", "Suite: baseline | delayed")
+		suite := fs.String("suite", "baseline", "Suite: baseline | delayed | ablation")
 		dataset := fs.String("dataset", filepath.Join(repoRoot, "data_to_upload/aishell_dataset/test-ne.json"), "Reference dataset JSONL")
 		neVocab := fs.String("ne-vocab", filepath.Join(repoRoot, "data_to_upload/aishell_vocab/test_ne.vocab"), "NE vocabulary JSON")
 		timestampsPath := fs.String("timestamps", "", "Optional shared reference char timestamps JSON (auto-detected if next to dataset)")
@@ -231,51 +225,6 @@ func main() {
 		}
 		if _, err := orchestrator.EvaluateSplitDirForSuite(*suite, *dataset, *neVocab, *resultsDir, opts); err != nil {
 			fmt.Fprintf(os.Stderr, "[eval] error: %v\n", err)
-			os.Exit(1)
-		}
-
-	case "doubao":
-		fs := flag.NewFlagSet("doubao", flag.ExitOnError)
-		mode := fs.String("mode", "wo_hotword", "Mode: wo_hotword | w_hotword")
-		dataset := fs.String("dataset", filepath.Join(repoRoot, "data_to_upload/aishell_dataset/test-ne.json"), "Dataset JSONL")
-		neVocab := fs.String("ne-vocab", filepath.Join(repoRoot, "data_to_upload/aishell_vocab/test_ne.vocab"), "NE vocabulary JSON")
-		wavRoot := fs.String("wav-root", "", "Optional audio root dir")
-		outDir := fs.String("out-dir", "", "Output directory")
-		tier := fs.String("tier", "express", "Recognition tier: express | standard")
-		boostingID := fs.String("boosting-table-id", "", "Optional Volcengine boosting_table_id")
-		maxHWChars := fs.Int("max-hotword-chars", 4800, "Max hotword chars in corpus.context")
-		enableITN := fs.Bool("enable-itn", false, "Enable API ITN")
-		enablePunc := fs.Bool("enable-punc", false, "Enable API punctuation")
-		conc := fs.Int("concurrency", 4, "Concurrent API workers")
-		timeout := fs.Int("timeout", 120, "Per-request timeout seconds")
-		maxSamples := fs.Int("max-samples", 0, "Limit utterances (0 = all)")
-		noResume := fs.Bool("no-resume", false, "Ignore checkpoints")
-		_ = fs.Parse(os.Args[2:])
-		if *outDir == "" {
-			fmt.Fprintln(os.Stderr, "[doubao] --out-dir is required")
-			os.Exit(1)
-		}
-		_, err := doubao.Run(ctx, doubao.RunConfig{
-			Mode:            *mode,
-			DatasetPath:     *dataset,
-			NEVocabPath:     *neVocab,
-			WavRoot:         *wavRoot,
-			OutDir:          *outDir,
-			Tier:            *tier,
-			BoostingTableID: *boostingID,
-			MaxHotwordChars: *maxHWChars,
-			EnableITN:       *enableITN,
-			EnablePunc:      *enablePunc,
-			Concurrency:     *conc,
-			TimeoutSec:      *timeout,
-			MaxSamples:      *maxSamples,
-			NoResume:        *noResume,
-		})
-		if errors.Is(err, doubao.ErrMissingAPIKey) {
-			os.Exit(2)
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[doubao] error: %v\n", err)
 			os.Exit(1)
 		}
 

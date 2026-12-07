@@ -1,30 +1,41 @@
-# Contextual & Streaming ASR Benchmark
+# Streaming & CopyNE ASR Benchmark
 
-Precision benchmark comparing **CopyNE** (`conf/copyne-conformer.yaml` + `avg.model`) against modern contextual and streaming ASR models on AISHELL (`test-ne.json` / `test_addne.json`) across **12 configurations**.
+Precision benchmark evaluating **CopyNE** (`conf/copyne-conformer.yaml` + `avg.model`, full & growing-chunk delayed replay) against self-hosted native streaming ASR models (**Zipformer**, **Paraformer**) on AISHELL (`test-ne.json` / `test_addne.json`).
 
 ## Architecture (Go + Isolated `uv` ML Runtimes)
 
 - **Single static Go binary (`bin/bench-asr`, `CGO_ENABLED=0` Linux x86_64, zero external Go deps)**:
-  - `bench-asr run`: Master orchestrator dispatching the 5 isolated `uv` ML runners + running Doubao-ASR and evaluation natively in-process.
-  - `bench-asr eval`: Parallel goroutine Levenshtein DP (`NE-CER | NE-WER`, `U-CER | U-WER`, `NE-S/D/I/N | U-S/D/I/N`, `NE-Recall`), embedded pure-Go Jieba DAG segmenter (349k words), Mandarin numeral TN, and Markdown/CSV/JSON summary aggregator.
-  - `bench-asr doubao`: Native Volcengine Seed-ASR 2.0 HTTP + TOS V4 HMAC-SHA256 signer + goroutine worker pool + checkpoint/resume (eliminates Python HTTP venv).
+  - `bench-asr run`: Master orchestrator dispatching the 3 isolated `uv` ML runners and running evaluation natively in-process across `baseline`, `delayed`, and `ablation` suites.
+  - `bench-asr eval`: Parallel goroutine Levenshtein DP (`NE-CER | NE-WER`, `U-CER | U-WER`, `NE-S/D/I/N | U-S/D/I/N`, `NE-Recall`), commit-lag diagnostics (`Algo-Lag`, `E2E-Lag`), embedded pure-Go Jieba DAG segmenter (349k words), Mandarin numeral TN, and Markdown/CSV/JSON summary aggregator.
   - `bench-asr change-wav-path` / `bench-asr json-to-text`: Fast native dataset utilities.
-- **5 isolated `uv` environments** (zero dependency clashes, kept in Python only where PyTorch/Transformers/ONNX Runtime wheels require it):
+- **3 isolated `uv` environments** (zero dependency clashes): `copyne`, `zipformer`, `paraformer`.
+
+### 1. Baseline Suite (`--suite baseline`, 4 configs)
 
 | Run ID | Model Row | Runtime | Notes |
 | --- | --- | --- | --- |
-| `copyne_wo_hotword` | CopyNE (pre-trained w/o hotword) | `envs/copyne` | Empty NE dict (pure null context $e_0=\varnothing$), beam=10 |
-| `copyne_w_hotword` | CopyNE (pre-trained w/ hotword) | `envs/copyne` | Full `test_ne.vocab` (1,186 NEs), `copy_threshold=0.9`, beam=10 |
-| `qwen3_asr_1_7b_wo_hotword` | Qwen3-ASR-1.7B (pre-trained w/o hotword) | `envs/qwen3_asr` | `Qwen/Qwen3-ASR-1.7B-hf`, `language="Chinese"` |
-| `qwen3_asr_1_7b_w_hotword` | Qwen3-ASR-1.7B (pre-trained w/ hotword) | `envs/qwen3_asr` | Full `test_ne.vocab` via `prompt` |
-| `zipformer_online_offline_mode` | Zipformer-online-transducer (offline pre-trained) | `envs/zipformer` | `sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30`, full-utt decode |
-| `zipformer_online_online_mode` | Zipformer-online-transducer (online pre-trained) | `envs/zipformer` | Simulated 160ms real-time chunk streaming |
-| `paraformer_online_offline_mode` | Paraformer-online-transducer (offline pre-trained) | `envs/paraformer` | `csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en`, full-utt decode |
-| `paraformer_online_online_mode` | Paraformer-online-transducer (online pre-trained) | `envs/paraformer` | Simulated 160ms real-time chunk streaming |
-| `voxtral_mini_4b_offline_mode` | Voxtral-Mini-4B-Realtime (offline pre-trained) | `envs/voxtral` | `mistralai/Voxtral-Mini-4B-Realtime-2602`, `is_streaming=False` |
-| `voxtral_mini_4b_online_mode` | Voxtral-Mini-4B-Realtime (online pre-trained) | `envs/voxtral` | Native Transformers chunk streaming (`num_delay_tokens * 80 ms` = 480ms algo delay) |
-| `doubao_asr_wo_hotword` | Doubao-ASR (w/o hotword) | `bin/bench-asr` (Go) | Volcengine Seed-ASR 2.0 (`express` flash / `standard`) |
-| `doubao_asr_w_hotword` | Doubao-ASR (w/ hotword) | `bin/bench-asr` (Go) | Full `test_ne.vocab` in `request.corpus.context` (or `boosting_table_id`) |
+| `copyne_wo_hotword` | CopyNE (pre-trained w/o hotword) | `envs/copyne` | Full-utterance, empty NE dict (pure null context $e_0=\varnothing$), beam=10 |
+| `copyne_w_hotword` | CopyNE (pre-trained w/ hotword) | `envs/copyne` | Full-utterance, full `test_ne.vocab` (1,186 NEs), `copy_threshold=0.9`, beam=10 |
+| `zipformer_online_online_mode` | Zipformer-online-transducer (online pre-trained) | `envs/zipformer` | `sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30`, simulated 160ms chunk streaming |
+| `paraformer_online_online_mode` | Paraformer-online-transducer (online pre-trained) | `envs/paraformer` | `csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en`, simulated 160ms chunk streaming |
+
+### 2. Generalized Delayed Suite (`--suite delayed`, 4 configs @ `S=2, H=3, 2000ms`)
+
+| Run ID | Model Row | Runtime | Notes |
+| --- | --- | --- | --- |
+| `copyne_wo_hotword_delayed` | CopyNE (w/o hotword, S2+H3 @ 2000ms) | `envs/copyne` | Prefix-forced growing-chunk replay + Stability S=2 / Holdback H=3 |
+| `copyne_w_hotword_delayed` | CopyNE (w/ hotword, S2+H3 @ 2000ms) | `envs/copyne` | Prefix-forced growing-chunk replay + atomic copy boundary guard |
+| `zipformer_online_delayed` | Zipformer-online-transducer (S2+H3 @ 2000ms) | `envs/zipformer` | Native incremental streaming + Stability S=2 / Holdback H=3 |
+| `paraformer_online_delayed` | Paraformer-online-transducer (S2+H3 @ 2000ms) | `envs/paraformer` | Native incremental streaming + Stability S=2 / Holdback H=3 |
+
+### 3. Unified Stride Ablation Suite (`--suite ablation`, 16 configs: `160ms`, `500ms`, `2000ms`, `full`)
+
+| Model Family | Run IDs | Strides | Notes |
+| --- | --- | --- | --- |
+| CopyNE (`w/o` hotword) | `copyne_wo_hotword_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Growing-chunk replay (`S2+H3`) + single-flush `full` trace |
+| CopyNE (`w/` hotword) | `copyne_w_hotword_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Growing-chunk replay (`S2+H3` + copy guard) + single-flush `full` trace |
+| Zipformer-online-transducer | `zipformer_online_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Native incremental streaming (`S2+H3`) + single-flush `full` trace |
+| Paraformer-online-transducer | `paraformer_online_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Native incremental streaming (`S2+H3`) + single-flush `full` trace |
 
 ## Metric Definitions
 
@@ -35,57 +46,40 @@ Precision benchmark comparing **CopyNE** (`conf/copyne-conformer.yaml` + `avg.mo
 - **NE-Recall**: Position-aware exact-match entity recall (`pred_ne == gold_ne` under minimum edit distance alignment).
 - **Text Normalization**: Punctuation/whitespace stripping + fullwidth-to-halfwidth ASCII normalization + Mandarin Arabic-to-Chinese numeral normalization (strict no-TN metrics are also logged inside every `metrics.json`).
 - **Delay (ms)**:
-  - Offline models: Mean end-of-utterance processing latency (`proc_sec * 1000`).
-  - Online models: Algorithmic lookahead delay (`chunk_ms` or Voxtral `num_delay_tokens * 80 ms`) + discrete-event real-time compute/tail latency (`max(0, t_final - T_audio) * 1000`).
+  - Full-utterance CopyNE: Mean end-of-utterance processing latency (`proc_sec * 1000`).
+  - Streaming / delayed models: Algorithmic lookahead delay (`chunk_ms`) + discrete-event real-time compute/tail latency (`max(0, t_final - T_audio) * 1000`).
+  - **Algo-Lag / E2E-Lag**: Character-level commit lag against shared forced-aligned reference character end-times (`data_to_upload/aishell_dataset/test-ne.char_timestamps.json`).
 - **RTF**: `total_processing_time_sec / total_audio_duration_sec`.
 - **`.asr dir`**: Output directory `results/<split>/<run_id>` containing `pred.asr` (`<key> <text>\n`), `timing.json`, `metrics.json`, and `utterance_timings.jsonl`.
 
 ## Quick Start
 
-### Kaggle
-Run [`kaggle_benchmark.ipynb`](kaggle_benchmark.ipynb) or execute directly (no Go install needed — `bin/bench-asr` is statically linked for Linux x86_64):
+### Kaggle Notebook
+- [`kaggle_benchmark.ipynb`](kaggle_benchmark.ipynb): Unified Kaggle runner covering all 3 suites via `SUITE = 'ablation' | 'baseline' | 'delayed'` (defaults to 16-config stride ablation across `160ms`, `500ms`, `2000ms`, `full` with 2× T4 CopyNE parallelism).
+
+### CLI Examples
 
 ```bash
 bash scripts/setup_envs.sh
-./bin/bench-asr run \
+
+# List all configs per suite
+./bin/bench-asr list-models --suite baseline
+./bin/bench-asr list-models --suite delayed
+./bin/bench-asr list-models --suite ablation
+
+# Run full 16-config stride ablation (CopyNE / Zipformer / Paraformer x 160ms, 500ms, 2000ms, full)
+./bin/bench-asr run --suite ablation \
     --dataset data_to_upload/aishell_dataset/test-ne.json \
     --ne-vocab data_to_upload/aishell_vocab/test_ne.vocab \
     --wav-root /kaggle/input/datasets/dullahn/aishell-libri/datasets/aishell \
-    --continue-on-error
-```
+    --results-root results_stride_ablation
 
-### Run Specific Model + Option
+# Run all 4 strides for one model family (e.g. zipformer, paraformer, or copyne)
+./bin/bench-asr run --suite ablation --model zipformer --results-root results_stride_ablation --max-samples 10
+./bin/bench-asr run --suite ablation --model paraformer --results-root results_stride_ablation --max-samples 10
 
-```bash
-# Single model + option
-./bin/bench-asr run --model qwen3_asr --option w_hotword \
-    --dataset data_to_upload/aishell_dataset/test-ne.json \
-    --wav-root /home/felix/steam/datasets/aishell
-
-# Both options of one model family, or all streaming online models
-./bin/bench-asr run --model copyne --max-samples 10
-./bin/bench-asr run --option online --max-samples 10
-
-# Or exact run_ids (see `./bin/bench-asr list-models`)
-./bin/bench-asr run \
-    --dataset data_to_upload/aishell_dataset/test-ne.json \
-    --wav-root /home/felix/steam/datasets/aishell \
-    --models copyne_wo_hotword,zipformer_online_online_mode \
-    --max-samples 10
-```
-
-### Generalized Delayed Benchmark (`Stability S=2 + Holdback H=3 @ 2000ms`)
-
-Run [`kaggle_delay_bench.ipynb`](kaggle_delay_bench.ipynb) or invoke `--suite delayed` directly (evaluates both **Algorithmic Commit Lag** and **End-to-End Commit Lag** against shared forced-aligned reference character timestamps in `data_to_upload/aishell_dataset/test-ne.char_timestamps.json`):
-
-```bash
-./bin/bench-asr list-models --suite delayed
-
-./bin/bench-asr run --suite delayed \
-    --model copyne --option w_hotword \
-    --dataset data_to_upload/aishell_dataset/test-ne.json \
-    --wav-root /home/felix/steam/datasets/aishell \
-    --results-root results_delayed
+# Or compare all 3 model families at one specific stride (e.g. 160ms or 500ms)
+./bin/bench-asr run --suite ablation --stride 160ms --results-root results_stride_ablation --max-samples 10
 ```
 
 ### Rebuild & Test Go Core

@@ -516,8 +516,8 @@ func TestCopyNEParity(t *testing.T) {
 func TestAggregationMarkdownAndCSV(t *testing.T) {
 	splitDir := t.TempDir()
 
-	// Populate one completed run dir (copyne_w_hotword)
-	runDir := filepath.Join(splitDir, "copyne_w_hotword")
+	// Populate one completed run dir (zipformer_online_online_mode)
+	runDir := filepath.Join(splitDir, "zipformer_online_online_mode")
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +548,7 @@ func TestAggregationMarkdownAndCSV(t *testing.T) {
 	}
 	delay := 125.5
 	timing := iox.TimingSummary{
-		Model:             "CopyNE (pre-trained w/ hotword)",
+		Model:             "Zipformer-online-transducer (online pre-trained)",
 		ASRFile:           filepath.Join(runDir, "pred.asr"),
 		ASRDir:            runDir,
 		NumUtterances:     10,
@@ -565,8 +565,8 @@ func TestAggregationMarkdownAndCSV(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(arts.Rows) != 12 {
-		t.Fatalf("expected 12 rows, got %d", len(arts.Rows))
+	if len(arts.Rows) != 4 {
+		t.Fatalf("expected 4 rows, got %d", len(arts.Rows))
 	}
 
 	mdBytes, err := os.ReadFile(arts.Markdown)
@@ -587,7 +587,7 @@ func TestAggregationMarkdownAndCSV(t *testing.T) {
 		t.Fatalf("summary.md missing rendered numeric values:\n%s", md)
 	}
 
-	// Verify RFC 4180 CSV parses cleanly with header + 12 rows
+	// Verify RFC 4180 CSV parses cleanly with header + 4 rows
 	csvBytes, err := os.ReadFile(arts.CSV)
 	if err != nil {
 		t.Fatal(err)
@@ -596,8 +596,8 @@ func TestAggregationMarkdownAndCSV(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recs) != 13 {
-		t.Fatalf("expected 13 CSV lines (header + 12 models), got %d", len(recs))
+	if len(recs) != 5 {
+		t.Fatalf("expected 5 CSV lines (header + 4 models), got %d", len(recs))
 	}
 }
 
@@ -672,7 +672,7 @@ root = pathlib.Path(sys.argv[1])
 files = (
     list((root / "src" / "bench_asr").glob("*.py"))
     + list((root / "runners").glob("*.py"))
-    + [root / "scripts" / "build_char_timestamps.py"]
+    + list((root / "scripts").glob("*.py"))
 )
 violations = []
 for p in files:

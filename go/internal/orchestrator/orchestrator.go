@@ -2,7 +2,6 @@ package orchestrator
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,7 +10,6 @@ import (
 	"strings"
 
 	"bench-context-asr/internal/aggregate"
-	"bench-context-asr/internal/doubao"
 	"bench-context-asr/internal/iox"
 	"bench-context-asr/internal/metrics"
 )
@@ -34,18 +32,13 @@ type Config struct {
 	MinNELen         int
 
 	// Per-model & delayed-policy tuning flags
-	CopyNECheckpoint  string
-	CopyNEBatchSize   int
-	QwenBatchSize     int
-	VoxtralBatchSize  int
-	UseKernels        bool
-	SherpaThreads     int
-	ChunkMs           float64
-	HoldTokens        int
-	StableUpdates     int
-	ParaformerQuant   string
-	DoubaoTier        string
-	DoubaoConcurrency int
+	CopyNECheckpoint string
+	CopyNEBatchSize  int
+	SherpaThreads    int
+	ChunkMs          float64
+	HoldTokens       int
+	StableUpdates    int
+	ParaformerQuant  string
 }
 
 func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []string) error {
@@ -124,11 +117,6 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 			args = append(args, "--checkpoint", cfg.CopyNECheckpoint)
 		}
 		args = append(args, "--batch-size", strconv.Itoa(maxInt(cfg.CopyNEBatchSize, 1)))
-	case "qwen3_asr":
-		args = append(args, "--batch-size", strconv.Itoa(maxInt(cfg.QwenBatchSize, 1)))
-		if cfg.UseKernels {
-			args = append(args, "--use-kernels")
-		}
 	case "zipformer", "paraformer":
 		args = append(args, "--num-threads", strconv.Itoa(maxInt(cfg.SherpaThreads, 1)))
 		if spec.IsStreaming && spec.DelayPolicy == "" {
@@ -137,16 +125,12 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 		if spec.EnvName == "paraformer" && cfg.ParaformerQuant != "" {
 			args = append(args, "--quant", cfg.ParaformerQuant)
 		}
-	case "voxtral":
-		if !spec.IsStreaming {
-			args = append(args, "--batch-size", strconv.Itoa(maxInt(cfg.VoxtralBatchSize, 1)))
-		}
-		if cfg.UseKernels {
-			args = append(args, "--use-kernels")
-		}
 	}
 	if spec.DelayPolicy != "" {
-		chunkMs := cfg.ChunkMs
+		chunkMs := spec.FixedChunkMs
+		if chunkMs <= 0 {
+			chunkMs = cfg.ChunkMs
+		}
 		if chunkMs <= 0 {
 			chunkMs = 2000.0
 		}
@@ -244,7 +228,7 @@ func EvaluateSplitDirForSuite(suite, datasetPath, neVocabPath, resultsSplitDir s
 		return aggregate.SummaryArtifacts{}, err
 	}
 	fmt.Print("\n" + aggregate.RenderRequirementMarkdown(arts.Rows))
-	if strings.EqualFold(strings.TrimSpace(suite), "delayed") {
+	if aggregate.IsDelaySuite(suite) {
 		fmt.Print("\n" + aggregate.RenderDelayLagMarkdown(arts.Rows))
 	}
 	fmt.Printf("[eval] Saved summary: %s and %s\n", arts.Markdown, arts.CSV)
@@ -299,43 +283,11 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 		for _, spec := range selected {
 			runDir := filepath.Join(resultsSplitDir, spec.RunID)
 			var runErr error
-			skipped := false
 
 			switch spec.Backend {
 			case "uv":
 				pyArgs := buildPythonRunnerArgs(spec, cfg, runDir)
 				runErr = runInUVEnv(ctx, cfg.RepoRoot, spec.EnvName, pyArgs)
-			case "go_doubao":
-				dbCfg := doubao.RunConfig{
-					Mode:        spec.Mode,
-					DatasetPath: cfg.DatasetPath,
-					NEVocabPath: cfg.NEVocabPath,
-					WavRoot:     cfg.WavRoot,
-					OutDir:      runDir,
-					Tier:        cfg.DoubaoTier,
-					Concurrency: cfg.DoubaoConcurrency,
-					MaxSamples:  cfg.MaxSamples,
-					NoResume:    cfg.NoResume,
-				}
-				var err error
-				if spec.DelayPolicy != "" {
-					chunkMs := cfg.ChunkMs
-					if chunkMs <= 0 {
-						chunkMs = 2000.0
-					}
-					fmt.Printf("\n[bench] >>> (native-go) doubao delayed %s (S%d+H%d @ %.0fms) -> %s\n",
-						spec.Mode, cfg.StableUpdates, cfg.HoldTokens, chunkMs, runDir)
-					_, err = doubao.RunDelayed(ctx, dbCfg, chunkMs, cfg.HoldTokens, cfg.StableUpdates)
-				} else {
-					fmt.Printf("\n[bench] >>> (native-go) doubao %s -> %s\n", spec.Mode, runDir)
-					_, err = doubao.Run(ctx, dbCfg)
-				}
-				if errors.Is(err, doubao.ErrMissingAPIKey) {
-					fmt.Printf("[bench] Notice: %s skipped (VOLCENGINE_API_KEY unset); continuing.\n", spec.RunID)
-					skipped = true
-				} else {
-					runErr = err
-				}
 			default:
 				runErr = fmt.Errorf("unsupported backend %q for %s", spec.Backend, spec.RunID)
 			}
@@ -349,24 +301,22 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 				continue
 			}
 
-			if !skipped {
-				predPath := filepath.Join(runDir, "pred.asr")
-				if st, err := os.Stat(predPath); err == nil && !st.IsDir() {
-					m, err := EvaluateRunDir(cfg.DatasetPath, cfg.NEVocabPath, runDir, "", evalOpts)
-					if err != nil {
-						return fmt.Errorf("evaluate %s: %w", spec.RunID, err)
-					}
-					neWER, uWER := 0.0, 0.0
-					if m.NEWER != nil {
-						neWER = *m.NEWER
-					}
-					if m.UWER != nil {
-						uWER = *m.UWER
-					}
-					fmt.Printf("[eval] %s: CER=%.2f%% | NE-CER=%.2f%% | NE-WER=%.2f%% | U-CER=%.2f%% | U-WER=%.2f%% | NE-Recall=%.2f%% (NE S/D/I/N=%d/%d/%d/%d, U S/D/I/N=%d/%d/%d/%d)\n",
-						spec.RunID, m.CER, m.NECER, neWER, m.UCER, uWER, m.NERecall,
-						m.NES, m.NED, m.NEI, m.NEN, m.US, m.UD, m.UI, m.UN)
+			predPath := filepath.Join(runDir, "pred.asr")
+			if st, err := os.Stat(predPath); err == nil && !st.IsDir() {
+				m, err := EvaluateRunDir(cfg.DatasetPath, cfg.NEVocabPath, runDir, "", evalOpts)
+				if err != nil {
+					return fmt.Errorf("evaluate %s: %w", spec.RunID, err)
 				}
+				neWER, uWER := 0.0, 0.0
+				if m.NEWER != nil {
+					neWER = *m.NEWER
+				}
+				if m.UWER != nil {
+					uWER = *m.UWER
+				}
+				fmt.Printf("[eval] %s: CER=%.2f%% | NE-CER=%.2f%% | NE-WER=%.2f%% | U-CER=%.2f%% | U-WER=%.2f%% | NE-Recall=%.2f%% (NE S/D/I/N=%d/%d/%d/%d, U S/D/I/N=%d/%d/%d/%d)\n",
+					spec.RunID, m.CER, m.NECER, neWER, m.UCER, uWER, m.NERecall,
+					m.NES, m.NED, m.NEI, m.NEN, m.US, m.UD, m.UI, m.UN)
 			}
 		}
 	}

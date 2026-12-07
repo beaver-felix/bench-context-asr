@@ -2,7 +2,7 @@
 """Precompute shared reference character acoustic end-timestamps using CopyNE CTC Viterbi alignment.
 
 Produces one canonical `char_timestamps.json` per dataset split so ALL models in the
-generalized delayed benchmark (CopyNE, Qwen3-ASR, Voxtral, Zipformer, Paraformer, Doubao)
+generalized delayed and CopyNE stride ablation benchmarks (CopyNE, Zipformer, Paraformer)
 are evaluated against the EXACT SAME character acoustic end times (zero per-model aligner bias).
 
 Run inside `envs/copyne`:
