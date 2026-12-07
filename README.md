@@ -54,8 +54,13 @@ Precision benchmark evaluating **CopyNE** (`conf/copyne-conformer.yaml` + `avg.m
 
 ## Quick Start
 
-### Kaggle Notebook
-- [`kaggle_benchmark.ipynb`](kaggle_benchmark.ipynb): Unified Kaggle runner covering all 3 suites via `SUITE = 'ablation' | 'baseline' | 'delayed'` (defaults to 16-config stride ablation across `160ms`, `500ms`, `2000ms`, `full` with 2× T4 CopyNE parallelism).
+### Kaggle Notebook (2× T4 Tuned)
+- [`kaggle_benchmark.ipynb`](kaggle_benchmark.ipynb): Unified Kaggle runner covering all 3 suites via `SUITE = 'ablation' | 'baseline' | 'delayed'` (defaults to 16-config stride ablation across `160ms`, `500ms`, `2000ms`, `full`) with:
+  - `torch.float16` autocast + decoder `F.scaled_dot_product_attention` + cached `SimpleAttention` projections on CopyNE
+  - 2× T4 independent 1-GPU parallelism (`OMP_NUM_THREADS=2` / `--copyne-cpu-threads 2`, zero PCIe sync)
+  - Hot-data preload (`/kaggle/input` → `/tmp/aishell_hot`) + shared `/tmp/copyne_fbank_cache`
+  - 20-utt pre-flight smoke test (FP16 check, VRAM/util, `data_load_pct`, `< 11.5h` wall-time & `< 20 GB` disk projections)
+  - 11.5h hard-exit (`--deadline-epoch` / `BENCH_DEADLINE_EPOCH`, exit code `75`) + `RESUME_FROM` multi-session resume.
 
 ### CLI Examples
 

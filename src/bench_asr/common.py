@@ -9,12 +9,33 @@ from __future__ import annotations
 import math
 import os
 import statistics
+import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
 import orjson
+
+# Distinct exit code (EX_TEMPFAIL) for clean 11.5h Kaggle session wall-clock exit.
+DEADLINE_EXIT_CODE = 75
+
+
+def resolve_deadline_epoch(explicit: float | None = None) -> float | None:
+    """Resolve Unix epoch deadline from explicit CLI flag or BENCH_DEADLINE_EPOCH env var."""
+    if explicit is not None and explicit > 0:
+        return float(explicit)
+    raw = os.environ.get("BENCH_DEADLINE_EPOCH", "").strip()
+    if not raw:
+        return None
+    val = float(raw)
+    return val if val > 0 else None
+
+
+def deadline_reached(deadline_epoch: float | None, safety_margin_sec: float = 0.0) -> bool:
+    if deadline_epoch is None or deadline_epoch <= 0:
+        return False
+    return time.time() >= (deadline_epoch - safety_margin_sec)
 
 
 def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
@@ -291,6 +312,7 @@ def summarize_and_save_run(
 
     audio_secs = [float(r["audio_sec"]) for r in ordered_records]
     proc_secs = [float(r["proc_sec"]) for r in ordered_records]
+    data_load_secs = [float(r["data_load_sec"]) for r in ordered_records if r.get("data_load_sec") is not None]
     delays_ms = [float(r["delay_ms"]) for r in ordered_records if r.get("delay_ms") is not None]
     algo_delays_ms = [float(r["algo_delay_ms"]) for r in ordered_records if r.get("algo_delay_ms") is not None]
     tail_delays_ms = [
@@ -306,7 +328,9 @@ def summarize_and_save_run(
 
     total_audio_sec = sum(audio_secs)
     total_proc_sec = sum(proc_secs)
+    total_data_load_sec = sum(data_load_secs)
     rtf = (total_proc_sec / total_audio_sec) if total_audio_sec > 0 else 0.0
+    data_load_pct = (total_data_load_sec * 100.0 / total_proc_sec) if (data_load_secs and total_proc_sec > 0) else None
 
     timing = {
         **run_meta,
@@ -316,6 +340,8 @@ def summarize_and_save_run(
         "num_missing": len(missing_keys),
         "total_audio_sec": round(total_audio_sec, 4),
         "processing_time_sec": round(total_proc_sec, 4),
+        "data_load_time_sec": round(total_data_load_sec, 4) if data_load_secs else None,
+        "data_load_pct": round(data_load_pct, 2) if data_load_pct is not None else None,
         "rtf": round(rtf, 6),
         "delay_ms": round(statistics.fmean(delays_ms), 3) if delays_ms else None,
         "p50_delay_ms": round(percentile(delays_ms, 50.0), 3) if delays_ms else None,

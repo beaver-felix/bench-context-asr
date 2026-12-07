@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -118,11 +119,15 @@ func main() {
 		minNELen := fs.Int("min-ne-len", 1, "Minimum NE char length to evaluate")
 		copyneCkpt := fs.String("copyne-checkpoint", "", "Explicit CopyNE checkpoint path")
 		copyneBS := fs.Int("copyne-batch-size", 1, "CopyNE full-utterance batch size")
+		copynePrec := fs.String("copyne-precision", "auto", "CopyNE compute precision: auto (fp16 on CUDA) | fp16 | fp32")
+		copyneThreads := fs.Int("copyne-cpu-threads", 2, "CopyNE PyTorch intra-op CPU threads (2 per GPU on Kaggle 4 vCPUs)")
+		copyneFbankCache := fs.String("copyne-fbank-cache", "", "Optional /tmp dir to cache CopyNE 80-mel fbank features across strides")
 		sherpaThreads := fs.Int("sherpa-threads", 4, "sherpa-onnx CPU threads")
 		chunkMs := fs.Float64("chunk-ms", 0.0, "Streaming/commit chunk size in ms (default: 160 for baseline, 2000 for delayed; fixed per config in ablation)")
 		holdTokens := fs.Int("hold-tokens", 3, "Trailing holdback H for --suite delayed / ablation")
 		stableUpdates := fs.Int("stable-updates", 2, "Consecutive stable updates S for --suite delayed / ablation")
 		paraQuant := fs.String("paraformer-quant", "fp32", "Paraformer ONNX precision: fp32 | int8")
+		deadlineEpoch := fs.Float64("deadline-epoch", 0.0, "Optional Unix epoch hard-exit deadline (or BENCH_DEADLINE_EPOCH env)")
 		_ = fs.Parse(os.Args[2:])
 
 		// Also allow extra positional model IDs after flags if user writes `--models a b`
@@ -163,13 +168,21 @@ func main() {
 			MinNELen:         *minNELen,
 			CopyNECheckpoint: *copyneCkpt,
 			CopyNEBatchSize:  *copyneBS,
+			CopyNEPrecision:  *copynePrec,
+			CopyNECPUThreads: *copyneThreads,
+			CopyNEFbankCache: *copyneFbankCache,
 			SherpaThreads:    *sherpaThreads,
 			ChunkMs:          resolvedChunkMs,
 			HoldTokens:       *holdTokens,
 			StableUpdates:    *stableUpdates,
 			ParaformerQuant:  *paraQuant,
+			DeadlineEpoch:    *deadlineEpoch,
 		}
 		if err := orchestrator.RunBenchmark(ctx, cfg); err != nil {
+			if errors.Is(err, orchestrator.ErrDeadlineReached) {
+				fmt.Fprintf(os.Stderr, "[bench] %v\n", err)
+				os.Exit(orchestrator.DeadlineExitCode)
+			}
 			fmt.Fprintf(os.Stderr, "[bench] fatal: %v\n", err)
 			os.Exit(1)
 		}

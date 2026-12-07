@@ -15,7 +15,9 @@ Run inside `envs/copyne`:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import os
 import sys
 import unicodedata
 from pathlib import Path
@@ -186,6 +188,14 @@ def main() -> None:
     skipped_oov = 0
     skipped_align = 0
 
+    amp_ctx = (
+        torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+        if device.type == "cuda"
+        else contextlib.nullcontext()
+    )
+    env_cache = os.environ.get("COPYNE_FBANK_CACHE_DIR", "").strip()
+    fbank_cache_dir = Path(env_cache) if env_cache else None
+
     for it in tqdm(items, desc="CTC forced alignment", unit="utt"):
         key = str(it["key"])
         ref_norm = norm_ref_chars(it["txt"])
@@ -206,9 +216,16 @@ def main() -> None:
 
         wav_path = resolve_wav_path(it["wav"], args.wav_root)
         fbank, dur = extract_fbank(wav_path, num_mel_bins=num_mel_bins)
-        speech = fbank.unsqueeze(0).to(device)
+        if fbank_cache_dir is not None:
+            fbank_cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file = fbank_cache_dir / f"{key}.npz"
+            if not cache_file.is_file():
+                tmp_file = fbank_cache_dir / f"{key}.{os.getpid()}.tmp.npz"
+                np.savez(tmp_file, fbank=fbank.numpy(), duration_sec=np.float64(dur))
+                os.replace(tmp_file, cache_file)
+        speech = fbank.unsqueeze(0).to(device, non_blocking=(device.type == "cuda"))
         lengths = torch.tensor([fbank.shape[0]], dtype=torch.int32, device=device)
-        with torch.no_grad():
+        with torch.inference_mode(), amp_ctx:
             enc, _ = model._forward_encoder(
                 speech,
                 lengths,

@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import math
+import os
 import subprocess
 import sys
 import time
@@ -22,6 +24,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import torch
+import torch.nn.functional as F
 import torchaudio as ta
 import yaml
 from tqdm import tqdm
@@ -31,10 +34,12 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from bench_asr.common import (
+    DEADLINE_EXIT_CODE,
     append_checkpoint_jsonl,
-    get_wav_duration,
+    deadline_reached,
     load_checkpoint_jsonl,
     load_jsonl,
+    resolve_deadline_epoch,
     resolve_wav_path,
     summarize_and_save_run,
 )
@@ -148,7 +153,21 @@ def resolve_char_dict(
     )
 
 
-def extract_fbank(wav_path: Path, num_mel_bins: int = 80, dither: float = 0.0) -> tuple[torch.Tensor, float]:
+def extract_fbank(
+    wav_path: Path,
+    num_mel_bins: int = 80,
+    dither: float = 0.0,
+    cache_dir: Path | None = None,
+    cache_key: str | None = None,
+) -> tuple[torch.Tensor, float]:
+    if cache_dir is not None and cache_key:
+        cache_file = cache_dir / f"{cache_key}.npz"
+        if cache_file.is_file():
+            with np.load(cache_file) as data:
+                fbank = torch.from_numpy(np.ascontiguousarray(data["fbank"], dtype=np.float32))
+                duration_sec = float(data["duration_sec"])
+            return fbank, duration_sec
+
     samples, sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
     if samples.ndim == 2:
         samples = samples.mean(axis=1, dtype=np.float32)
@@ -167,7 +186,100 @@ def extract_fbank(wav_path: Path, num_mel_bins: int = 80, dither: float = 0.0) -
         energy_floor=0.0,
         sample_frequency=sr,
     )
+    if cache_dir is not None and cache_key:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / f"{cache_key}.npz"
+        tmp_file = cache_dir / f"{cache_key}.{os.getpid()}.tmp.npz"
+        np.savez(tmp_file, fbank=fbank.numpy(), duration_sec=np.float64(duration_sec))
+        os.replace(tmp_file, cache_file)
     return fbank, duration_sec
+
+
+def patch_copyne_for_t4(model: Any, enable_sdpa: bool = True) -> dict[str, Any]:
+    """Patch CopyNE attention modules for T4 FP16 autocast, inference_mode safety, and SDPA.
+
+    1. Patches `SimpleAttention.forward` so it never creates `requires_grad=True` tensors
+       (safe under `@torch.inference_mode()`), preserves FP16/FP32 dtype safety across
+       `masked_scatter`, keeps softmax in FP32, and caches `cocoder_w(c_h)` across beam steps.
+    2. Patches decoder `MultiHeadedAttention` (exact class, excluding encoder
+       `RelPositionMultiHeadedAttention`) to dispatch `F.scaled_dot_product_attention`
+       (memory-efficient FP16 kernel on Turing SM 7.5).
+    """
+    from wenet.transformer.attention import MultiHeadedAttention
+
+    patched_sdpa = 0
+    if enable_sdpa and hasattr(F, "scaled_dot_product_attention"):
+        def _sdpa_forward(
+            self,
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            mask: torch.Tensor = torch.ones((0, 0, 0), dtype=torch.bool),
+            pos_emb: torch.Tensor = torch.empty(0),
+            cache: torch.Tensor = torch.zeros((0, 0, 0, 0)),
+        ):
+            q, k, v = self.forward_qkv(query, key, value)
+            if cache.size(0) > 0:
+                key_cache, value_cache = torch.split(cache, cache.size(-1) // 2, dim=-1)
+                k = torch.cat([key_cache, k], dim=2)
+                v = torch.cat([value_cache, v], dim=2)
+            new_cache = torch.cat((k, v), dim=-1)
+            attn_mask = mask.unsqueeze(1).bool() if mask.size(2) > 0 else None
+            x = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                dropout_p=self.dropout.p if self.training else 0.0,
+            )
+            n_batch = value.size(0)
+            x = x.transpose(1, 2).contiguous().view(n_batch, -1, self.h * self.d_k)
+            return self.linear_out(x), new_cache
+
+        for mod in model.modules():
+            if type(mod) is MultiHeadedAttention:
+                mod.forward = types.MethodType(_sdpa_forward, mod)
+                patched_sdpa += 1
+
+    patched_conatt = False
+    conatt = getattr(getattr(model, "decoder", None), "conatt", None)
+    if conatt is not None and type(conatt).__name__ == "SimpleAttention":
+        proj_cache: dict[tuple[int, tuple[int, ...], torch.dtype, bool], torch.Tensor] = {}
+
+        def _fast_simple_att_forward(self, d_h, c_h, need_att_mask, preatt=None):
+            batch_size, max_len = d_h.shape[0], d_h.shape[1]
+            n_v = c_h.shape[0]
+            need_att_d = d_h[need_att_mask]
+            projed_d = self.decoder_w(need_att_d)
+            cache_key = (c_h.data_ptr(), tuple(c_h.shape), c_h.dtype, torch.is_autocast_enabled())
+            projed_c = proj_cache.get(cache_key)
+            if projed_c is None:
+                projed_c = self.cocoder_w(c_h)
+                if len(proj_cache) > 8:
+                    proj_cache.clear()
+                proj_cache[cache_key] = projed_c
+            score = torch.matmul(projed_d, projed_c.transpose(0, 1)) / math.sqrt(self.att_dim)
+            all_score = torch.full(
+                (batch_size, max_len, n_v),
+                -float("inf"),
+                dtype=score.dtype,
+                device=d_h.device,
+            )
+            all_score = all_score.masked_scatter(need_att_mask.unsqueeze(-1), score)
+            p = torch.softmax(score.float(), dim=-1)
+            all_att = torch.zeros(
+                (batch_size, max_len, n_v),
+                dtype=p.dtype,
+                device=d_h.device,
+            )
+            all_att = all_att.masked_scatter(need_att_mask.unsqueeze(-1), p)
+            context_repr = torch.matmul(all_att.to(c_h.dtype), c_h)
+            return context_repr, all_att, all_score
+
+        conatt.forward = types.MethodType(_fast_simple_att_forward, conatt)
+        patched_conatt = True
+
+    return {"sdpa_layers": patched_sdpa, "conatt_patched": patched_conatt}
 
 
 def render_token(wid: int, id_to_char: dict[int, str], eos_id: int) -> str:
@@ -305,11 +417,20 @@ def infer_copyne_delayed(
     chunk_ms: float,
     hold_tokens: int,
     stable_updates: int,
+    use_fp16: bool = False,
+    fbank_cache_dir: Path | None = None,
+    cache_key: str | None = None,
 ) -> tuple[str, float, dict[str, Any], dict[str, Any]]:
     """Run growing-prefix Stability + Holdback delayed decoding on one utterance."""
     t_feat0 = time.perf_counter()
-    fbank, duration_sec = extract_fbank(wav_path, num_mel_bins=num_mel_bins, dither=dither)
-    fbank_dev = fbank.to(device)
+    fbank, duration_sec = extract_fbank(
+        wav_path,
+        num_mel_bins=num_mel_bins,
+        dither=dither,
+        cache_dir=fbank_cache_dir,
+        cache_key=cache_key,
+    )
+    fbank_dev = fbank.to(device, non_blocking=(device.type == "cuda"))
     feat_sec = time.perf_counter() - t_feat0
 
     total_frames = int(fbank_dev.shape[0])
@@ -321,6 +442,11 @@ def infer_copyne_delayed(
         chunk_ms=chunk_ms,
     )
     use_copy = mode == "w_hotword"
+    amp_ctx = (
+        torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+        if (use_fp16 and device.type == "cuda")
+        else contextlib.nullcontext()
+    )
 
     for idx, end_frame in enumerate(endpoints):
         is_final = end_frame == total_frames
@@ -331,51 +457,52 @@ def infer_copyne_delayed(
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
-        enc_out, enc_mask = model._forward_encoder(
-            speech,
-            lengths,
-            decoding_chunk_size=-1,
-            num_decoding_left_chunks=-1,
-            simulate_streaming=False,
-        )
-        committed_ids = [int(x) for x in ctrl.committed]
-        collector: dict[str, Any] = {}
-        if len(committed_ids) >= enc_out.size(1):
-            hyp_ids = list(committed_ids)
-            copy_spans: list[tuple[int, int]] = []
-        else:
-            with _prefix_forced_hooks(
-                model, enc_out, enc_mask, committed_ids, context_tensor, use_copy, collector
-            ):
-                dummy_speech = enc_out.new_zeros((1, 1, 1))
-                dummy_len = torch.ones(1, dtype=torch.int32, device=device)
-                if use_copy:
-                    hyps, _ = model.copy_recognize(
-                        dummy_speech,
-                        dummy_len,
-                        beam_size=beam_size,
-                        context=context_repr,
-                        context_tensor=context_tensor,
-                        copy_threshold=copy_threshold,
-                    )
-                else:
-                    hyps, _ = model.recognize(
-                        dummy_speech,
-                        dummy_len,
-                        beam_size=beam_size,
-                        context=context_repr,
-                        context_tensor=context_tensor,
-                    )
-            hyp_ids = _trim_ids(hyps[0].tolist(), eos_id)
-            if hyp_ids[: len(committed_ids)] != committed_ids:
-                hyp_ids = committed_ids + hyp_ids[len(committed_ids) :]
-            scores = collector.get("beam_scores") or []
-            spans_list = collector.get("beam_spans") or []
-            if scores and spans_list:
-                best_b = max(range(len(scores)), key=scores.__getitem__)
-                copy_spans = spans_list[best_b]
+        with amp_ctx:
+            enc_out, enc_mask = model._forward_encoder(
+                speech,
+                lengths,
+                decoding_chunk_size=-1,
+                num_decoding_left_chunks=-1,
+                simulate_streaming=False,
+            )
+            committed_ids = [int(x) for x in ctrl.committed]
+            collector: dict[str, Any] = {}
+            if len(committed_ids) >= enc_out.size(1):
+                hyp_ids = list(committed_ids)
+                copy_spans: list[tuple[int, int]] = []
             else:
-                copy_spans = []
+                with _prefix_forced_hooks(
+                    model, enc_out, enc_mask, committed_ids, context_tensor, use_copy, collector
+                ):
+                    dummy_speech = enc_out.new_zeros((1, 1, 1))
+                    dummy_len = torch.ones(1, dtype=torch.int32, device=device)
+                    if use_copy:
+                        hyps, _ = model.copy_recognize(
+                            dummy_speech,
+                            dummy_len,
+                            beam_size=beam_size,
+                            context=context_repr,
+                            context_tensor=context_tensor,
+                            copy_threshold=copy_threshold,
+                        )
+                    else:
+                        hyps, _ = model.recognize(
+                            dummy_speech,
+                            dummy_len,
+                            beam_size=beam_size,
+                            context=context_repr,
+                            context_tensor=context_tensor,
+                        )
+                hyp_ids = _trim_ids(hyps[0].tolist(), eos_id)
+                if hyp_ids[: len(committed_ids)] != committed_ids:
+                    hyp_ids = committed_ids + hyp_ids[len(committed_ids) :]
+                scores = collector.get("beam_scores") or []
+                spans_list = collector.get("beam_spans") or []
+                if scores and spans_list:
+                    best_b = max(range(len(scores)), key=scores.__getitem__)
+                    copy_spans = spans_list[best_b]
+                else:
+                    copy_spans = []
         if device.type == "cuda":
             torch.cuda.synchronize()
         compute_s = (time.perf_counter() - t0) + (feat_sec if idx == 0 else 0.0)
@@ -392,7 +519,9 @@ def infer_copyne_delayed(
 
     final_ids = [int(x) for x in ctrl.committed]
     final_text = decode_ids_to_text(final_ids, id_to_char, eos_id)
-    return final_text, duration_sec, ctrl.timing_stats(), ctrl.trace_record("", final_text)
+    stats = ctrl.timing_stats()
+    stats["data_load_sec"] = round(feat_sec, 6)
+    return final_text, duration_sec, stats, ctrl.trace_record("", final_text)
 
 
 def main() -> None:
@@ -419,12 +548,36 @@ def main() -> None:
     parser.add_argument("--dither", type=float, default=0.0, help="Fbank dither (0.0 = deterministic)")
     parser.add_argument("--seed", type=int, default=777)
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+    parser.add_argument(
+        "--precision",
+        type=str,
+        default="auto",
+        choices=["auto", "fp16", "fp32"],
+        help="Compute precision (auto = torch.float16 autocast on CUDA / T4 SM 7.5, fp32 on CPU)",
+    )
+    parser.add_argument("--no-sdpa", action="store_true", help="Disable F.scaled_dot_product_attention patch in decoder")
+    parser.add_argument("--cpu-threads", type=int, default=2, help="PyTorch intra-op CPU threads (2 per GPU on Kaggle 4 vCPUs)")
+    parser.add_argument("--fbank-cache-dir", type=Path, default=None, help="Optional /tmp dir to cache extracted 80-mel fbank .npz across strides")
+    parser.add_argument("--deadline-epoch", type=float, default=None, help="Unix timestamp hard-exit deadline (or BENCH_DEADLINE_EPOCH env)")
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
+    if args.cpu_threads > 0:
+        torch.set_num_threads(args.cpu_threads)
     device = torch.device("cuda" if (args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available())) else "cpu")
+    use_fp16 = (args.precision == "fp16" or (args.precision == "auto" and device.type == "cuda"))
+    if use_fp16 and device.type != "cuda":
+        raise RuntimeError("--precision fp16 requires CUDA device")
+    active_precision = "fp16" if use_fp16 else "fp32"
+
+    fbank_cache_dir = args.fbank_cache_dir
+    if fbank_cache_dir is None:
+        env_cache = os.environ.get("COPYNE_FBANK_CACHE_DIR", "").strip()
+        if env_cache:
+            fbank_cache_dir = Path(env_cache)
+    deadline_epoch = resolve_deadline_epoch(args.deadline_epoch)
 
     copyne_dir = ensure_copyne_repo(args.copyne_dir)
     if str(copyne_dir) not in sys.path:
@@ -464,14 +617,20 @@ def main() -> None:
     model_configs["add_copy_loss"] = True
     model_configs["no_concat"] = False
 
-    print(f"[copyne] Initializing model from {config_path.name} on {device} ...")
+    print(f"[copyne] Initializing model from {config_path.name} on {device} (precision={active_precision}) ...")
     model = init_asr_model(model_configs)
     model.load_state_dict(state_dict, strict=True)
     model.to(device)
     model.eval()
+    patch_info = patch_copyne_for_t4(model, enable_sdpa=(not args.no_sdpa))
 
     # Build context tensor: empty (pure null context e_0) for wo_hotword, full NE vocab for w_hotword.
-    with torch.no_grad():
+    amp_ctx = (
+        torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+        if use_fp16
+        else contextlib.nullcontext()
+    )
+    with torch.inference_mode():
         if args.mode == "w_hotword":
             ne_vocab_map = read_context_table(str(args.ne_vocab))
             context_tensor = build_context_tensor(ne_vocab_map, symbol_vocab, pad_value=-1).to(device)
@@ -483,8 +642,10 @@ def main() -> None:
             n_hotwords = 0
 
     print(
-        f"[copyne] Ready: mode={args.mode}, hotwords={n_hotwords}, "
-        f"beam_size={args.beam_size}, copy_threshold={args.copy_threshold}, batch_size={args.batch_size}"
+        f"[copyne] Ready: mode={args.mode}, precision={active_precision}, sdpa_layers={patch_info['sdpa_layers']}, "
+        f"conatt_cached={patch_info['conatt_patched']}, cpu_threads={args.cpu_threads}, hotwords={n_hotwords}, "
+        f"beam_size={args.beam_size}, copy_threshold={args.copy_threshold}, batch_size={args.batch_size}, "
+        f"fbank_cache={fbank_cache_dir}"
     )
 
     items = load_jsonl(args.dataset)
@@ -502,13 +663,26 @@ def main() -> None:
     done_records = load_checkpoint_jsonl(ckpt_jsonl)
     pending = [it for it in items if str(it["key"]) not in done_records]
 
-    # Warmup once on first pending utterance (excluded from benchmark timing)
+    # Warmup once on first pending utterance and verify active FP16 tensor dtype (zero silent fallback).
+    verified_enc_dtype = "none"
     if pending and device.type == "cuda":
+        w_key = str(pending[0]["key"])
         w_path = resolve_wav_path(pending[0]["wav"], args.wav_root)
-        w_fbank, _ = extract_fbank(w_path, num_mel_bins=num_mel_bins, dither=args.dither)
+        w_fbank, _ = extract_fbank(
+            w_path, num_mel_bins=num_mel_bins, dither=args.dither, cache_dir=fbank_cache_dir, cache_key=w_key
+        )
         w_feat = w_fbank.unsqueeze(0).to(device)
         w_len = torch.tensor([w_fbank.size(0)], dtype=torch.int32, device=device)
-        with torch.no_grad():
+        with torch.inference_mode(), amp_ctx:
+            w_enc, _ = model._forward_encoder(w_feat, w_len, -1, -1, False)
+            verified_enc_dtype = str(w_enc.dtype)
+            # Confirm torch.float16 is genuinely active on Linear projections (encoder ends with LayerNorm -> fp32).
+            w_proj = model.decoder.conatt.decoder_w(w_enc[:, :1, :])
+            verified_proj_dtype = str(w_proj.dtype)
+            if use_fp16 and w_proj.dtype != torch.float16:
+                raise RuntimeError(f"Expected active torch.float16 under autocast, got {w_proj.dtype}")
+            if w_proj.dtype == torch.bfloat16:
+                raise RuntimeError("Silent BF16 fallback detected — forbidden on Kaggle T4 (SM 7.5)")
             if args.mode == "w_hotword":
                 model.copy_recognize(
                     w_feat, w_len, beam_size=args.beam_size, context=context_repr,
@@ -520,11 +694,20 @@ def main() -> None:
                     context_tensor=context_tensor,
                 )
         torch.cuda.synchronize()
+        print(f"[copyne] Warmup verified: active_linear_dtype={verified_proj_dtype}, enc_out_dtype={verified_enc_dtype}")
 
     bs = max(1, args.batch_size)
+    stopped_early = False
     if args.delay_policy != "none":
         pbar = tqdm(pending, desc=f"CopyNE ({args.mode}, {args.delay_policy})", unit="utt")
         for it in pbar:
+            if deadline_reached(deadline_epoch):
+                stopped_early = True
+                print(
+                    f"[copyne] Deadline reached ({len(done_records)}/{len(items)} utts done); "
+                    "flushing resumable state and exiting cleanly."
+                )
+                break
             key = str(it["key"])
             wav_path = resolve_wav_path(it["wav"], args.wav_root)
             if not wav_path.is_file():
@@ -545,6 +728,9 @@ def main() -> None:
                 chunk_ms=args.chunk_ms,
                 hold_tokens=args.hold_tokens,
                 stable_updates=args.stable_updates,
+                use_fp16=use_fp16,
+                fbank_cache_dir=fbank_cache_dir,
+                cache_key=key,
             )
             trace["key"] = key
             rec = {
@@ -559,6 +745,13 @@ def main() -> None:
     else:
         pbar = tqdm(range(0, len(pending), bs), desc=f"CopyNE ({args.mode})", unit="batch")
         for start_idx in pbar:
+            if deadline_reached(deadline_epoch):
+                stopped_early = True
+                print(
+                    f"[copyne] Deadline reached ({len(done_records)}/{len(items)} utts done); "
+                    "flushing resumable state and exiting cleanly."
+                )
+                break
             batch_items = pending[start_idx : start_idx + bs]
             fbanks: list[torch.Tensor] = []
             durations: list[float] = []
@@ -566,21 +759,29 @@ def main() -> None:
 
             t_feat0 = time.perf_counter()
             for it in batch_items:
+                key = str(it["key"])
                 wav_path = resolve_wav_path(it["wav"], args.wav_root)
                 if not wav_path.is_file():
                     raise FileNotFoundError(f"Audio file not found: {wav_path}")
-                fb, dur = extract_fbank(wav_path, num_mel_bins=num_mel_bins, dither=args.dither)
+                fb, dur = extract_fbank(
+                    wav_path,
+                    num_mel_bins=num_mel_bins,
+                    dither=args.dither,
+                    cache_dir=fbank_cache_dir,
+                    cache_key=key,
+                )
                 fbanks.append(fb)
                 durations.append(dur)
-                keys.append(str(it["key"]))
+                keys.append(key)
 
-            audio_feat = supar_pad(fbanks).to(device)
+            audio_feat = supar_pad(fbanks).to(device, non_blocking=(device.type == "cuda"))
             feat_lens = torch.tensor([f.size(0) for f in fbanks], dtype=torch.int32, device=device)
+            data_load_batch_sec = time.perf_counter() - t_feat0
 
             if device.type == "cuda":
                 torch.cuda.synchronize()
             t_dec0 = time.perf_counter()
-            with torch.no_grad():
+            with torch.inference_mode(), amp_ctx:
                 if args.mode == "w_hotword":
                     hyps, _ = model.copy_recognize(
                         audio_feat,
@@ -602,11 +803,11 @@ def main() -> None:
                 torch.cuda.synchronize()
             t_end = time.perf_counter()
 
-            # Total inference time includes fbank feature extraction + neural decode.
+            # Total inference time includes fbank feature load + neural decode.
             total_batch_sec = t_end - t_feat0
             decode_batch_sec = t_end - t_dec0
             per_utt_proc = total_batch_sec / len(batch_items)
-            # End-of-utterance delay: full batch wall time if batch_size==1, amortized otherwise.
+            per_utt_load = data_load_batch_sec / len(batch_items)
             per_utt_delay_ms = per_utt_proc * 1000.0
 
             hyps_list = [h.tolist() for h in hyps]
@@ -618,6 +819,7 @@ def main() -> None:
                     "audio_sec": round(dur, 6),
                     "proc_sec": round(per_utt_proc, 6),
                     "decode_sec": round(decode_batch_sec / len(batch_items), 6),
+                    "data_load_sec": round(per_utt_load, 6),
                     "delay_ms": round(per_utt_delay_ms, 3),
                     "algo_delay_ms": 0.0,
                     "compute_tail_delay_ms": round(per_utt_delay_ms, 3),
@@ -642,6 +844,8 @@ def main() -> None:
     run_meta: dict[str, Any] = {
         "model": model_label,
         "mode": args.mode,
+        "precision": active_precision,
+        "sdpa_layers": patch_info["sdpa_layers"],
         "delay_policy": args.delay_policy,
         "chunk_ms": args.chunk_ms if args.delay_policy != "none" else None,
         "hold_tokens": args.hold_tokens if args.delay_policy != "none" else None,
@@ -654,13 +858,17 @@ def main() -> None:
         "copy_threshold": args.copy_threshold if args.mode == "w_hotword" else None,
         "batch_size": 1 if args.delay_policy != "none" else bs,
         "device": str(device),
+        "stopped_early_deadline": stopped_early,
     }
     timing = summarize_and_save_run(args.out_dir, run_meta, items, done_records)
+    delay_str = f"{timing['delay_ms']:.1f}ms" if timing["delay_ms"] is not None else "n/a"
     print(
-        f"[copyne] Finished ({args.mode}): utts={timing['num_utterances']}, "
-        f"proc={timing['processing_time_sec']:.2f}s, audio={timing['total_audio_sec']:.2f}s, "
-        f"RTF={timing['rtf']:.4f}, delay={timing['delay_ms']:.1f}ms"
+        f"[copyne] Finished ({args.mode}, {active_precision}): utts={timing['num_utterances']}/{len(items)}, "
+        f"proc={timing['processing_time_sec']:.2f}s, load_pct={timing['data_load_pct']}%, "
+        f"audio={timing['total_audio_sec']:.2f}s, RTF={timing['rtf']:.4f}, delay={delay_str}"
     )
+    if stopped_early:
+        sys.exit(DEADLINE_EXIT_CODE)
 
 
 if __name__ == "__main__":

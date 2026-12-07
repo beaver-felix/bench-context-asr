@@ -28,11 +28,14 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from bench_asr.common import (
+    DEADLINE_EXIT_CODE,
     StreamingDelayTracker,
     append_checkpoint_jsonl,
+    deadline_reached,
     load_checkpoint_jsonl,
     load_jsonl,
     read_audio_float32_16k,
+    resolve_deadline_epoch,
     resolve_wav_path,
     summarize_and_save_run,
 )
@@ -235,9 +238,11 @@ def main() -> None:
     parser.add_argument("--hold-tokens", type=int, default=3, help="Trailing holdback H for stability_holdback")
     parser.add_argument("--stable-updates", type=int, default=2, help="Consecutive stable updates S for stability_holdback")
     parser.add_argument("--tail-pad-sec", type=float, default=0.66, help="Trailing silence padding for final flush")
+    parser.add_argument("--deadline-epoch", type=float, default=None, help="Unix timestamp hard-exit deadline (or BENCH_DEADLINE_EPOCH env)")
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
+    deadline_epoch = resolve_deadline_epoch(args.deadline_epoch)
 
     model_dir = ensure_model(args.cache_dir)
     print(f"[zipformer] Loading {model_dir} (mode={args.mode}, threads={args.num_threads}, provider={args.provider}) ...")
@@ -276,13 +281,23 @@ def main() -> None:
         _ = decode_online(recognizer, s0[: min(len(s0), sr0)], sr0, args.chunk_ms, args.tail_pad_sec)
 
     desc = f"Zipformer ({args.mode}, {args.delay_policy})" if args.delay_policy != "none" else f"Zipformer ({args.mode})"
+    stopped_early = False
     pbar = tqdm(pending, desc=desc, unit="utt")
     for it in pbar:
+        if deadline_reached(deadline_epoch):
+            stopped_early = True
+            print(
+                f"[zipformer] Deadline reached ({len(done_records)}/{len(items)} utts done); "
+                "flushing resumable state and exiting cleanly."
+            )
+            break
         key = str(it["key"])
         wav_path = resolve_wav_path(it["wav"], args.wav_root)
         if not wav_path.is_file():
             raise FileNotFoundError(f"Audio file not found: {wav_path}")
+        t_load0 = time.perf_counter()
         samples, sr = read_audio_float32_16k(wav_path)
+        data_load_sec = time.perf_counter() - t_load0
         audio_sec = len(samples) / float(sr)
 
         if args.delay_policy == "stability_holdback":
@@ -302,6 +317,7 @@ def main() -> None:
             "key": key,
             "text": text,
             "audio_sec": round(audio_sec, 6),
+            "data_load_sec": round(data_load_sec, 6),
             **stats,
         }
         append_checkpoint_jsonl(ckpt_jsonl, rec)
@@ -326,13 +342,17 @@ def main() -> None:
         "decoding_method": args.decoding_method,
         "num_threads": args.num_threads,
         "provider": args.provider,
+        "stopped_early_deadline": stopped_early,
     }
     timing = summarize_and_save_run(args.out_dir, run_meta, items, done_records)
+    delay_str = f"{timing['delay_ms']:.1f}ms" if timing["delay_ms"] is not None else "n/a"
     print(
-        f"[zipformer] Finished ({args.mode}): utts={timing['num_utterances']}, "
-        f"proc={timing['processing_time_sec']:.2f}s, audio={timing['total_audio_sec']:.2f}s, "
-        f"RTF={timing['rtf']:.4f}, delay={timing['delay_ms']:.1f}ms"
+        f"[zipformer] Finished ({args.mode}): utts={timing['num_utterances']}/{len(items)}, "
+        f"proc={timing['processing_time_sec']:.2f}s, load_pct={timing['data_load_pct']}%, "
+        f"audio={timing['total_audio_sec']:.2f}s, RTF={timing['rtf']:.4f}, delay={delay_str}"
     )
+    if stopped_early:
+        sys.exit(DEADLINE_EXIT_CODE)
 
 
 if __name__ == "__main__":

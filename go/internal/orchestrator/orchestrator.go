@@ -2,21 +2,29 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"bench-context-asr/internal/aggregate"
 	"bench-context-asr/internal/iox"
 	"bench-context-asr/internal/metrics"
 )
 
+// DeadlineExitCode matches Python runners' EX_TEMPFAIL exit code for clean 11.5h Kaggle session cutoff.
+const DeadlineExitCode = 75
+
+// ErrDeadlineReached signals that inference stopped cleanly at the configured wall-clock deadline.
+var ErrDeadlineReached = errors.New("wall-clock deadline reached; resumable state saved")
+
 type Config struct {
 	RepoRoot         string
-	Suite            string // "baseline" (default) | "delayed"
+	Suite            string // "baseline" (default) | "delayed" | "ablation"
 	DatasetPath      string
 	NEVocabPath      string
 	TimestampsPath   string
@@ -31,14 +39,18 @@ type Config struct {
 	CaseSensitive    bool
 	MinNELen         int
 
-	// Per-model & delayed-policy tuning flags
+	// Per-model, T4 runtime & delayed-policy tuning flags
 	CopyNECheckpoint string
 	CopyNEBatchSize  int
+	CopyNEPrecision  string // auto | fp16 | fp32
+	CopyNECPUThreads int
+	CopyNEFbankCache string
 	SherpaThreads    int
 	ChunkMs          float64
 	HoldTokens       int
 	StableUpdates    int
 	ParaformerQuant  string
+	DeadlineEpoch    float64
 }
 
 func runInUVEnv(ctx context.Context, repoRoot, envName string, pythonArgs []string) error {
@@ -110,6 +122,9 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 	if cfg.NoResume {
 		args = append(args, "--no-resume")
 	}
+	if cfg.DeadlineEpoch > 0 {
+		args = append(args, "--deadline-epoch", strconv.FormatFloat(cfg.DeadlineEpoch, 'f', 3, 64))
+	}
 
 	switch spec.EnvName {
 	case "copyne":
@@ -117,6 +132,15 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 			args = append(args, "--checkpoint", cfg.CopyNECheckpoint)
 		}
 		args = append(args, "--batch-size", strconv.Itoa(maxInt(cfg.CopyNEBatchSize, 1)))
+		if cfg.CopyNEPrecision != "" {
+			args = append(args, "--precision", cfg.CopyNEPrecision)
+		}
+		if cfg.CopyNECPUThreads > 0 {
+			args = append(args, "--cpu-threads", strconv.Itoa(cfg.CopyNECPUThreads))
+		}
+		if cfg.CopyNEFbankCache != "" {
+			args = append(args, "--fbank-cache-dir", cfg.CopyNEFbankCache)
+		}
 	case "zipformer", "paraformer":
 		args = append(args, "--num-threads", strconv.Itoa(maxInt(cfg.SherpaThreads, 1)))
 		if spec.IsStreaming && spec.DelayPolicy == "" {
@@ -273,14 +297,30 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 		TimestampsPath:    cfg.TimestampsPath,
 	}
 
+	effectiveDeadline := cfg.DeadlineEpoch
+	if effectiveDeadline <= 0 {
+		if raw := strings.TrimSpace(os.Getenv("BENCH_DEADLINE_EPOCH")); raw != "" {
+			if parsed, err := strconv.ParseFloat(raw, 64); err == nil && parsed > 0 {
+				effectiveDeadline = parsed
+			}
+		}
+	}
+	cfg.DeadlineEpoch = effectiveDeadline
+
 	type runFailure struct {
 		runID string
 		err   error
 	}
 	var failures []runFailure
+	deadlineHit := false
 
 	if !cfg.SkipInference {
 		for _, spec := range selected {
+			if effectiveDeadline > 0 && float64(time.Now().Unix()) >= effectiveDeadline {
+				fmt.Printf("[bench] Deadline reached before %s; stopping cleanly to finalize summaries.\n", spec.RunID)
+				deadlineHit = true
+				break
+			}
 			runDir := filepath.Join(resultsSplitDir, spec.RunID)
 			var runErr error
 
@@ -290,6 +330,13 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 				runErr = runInUVEnv(ctx, cfg.RepoRoot, spec.EnvName, pyArgs)
 			default:
 				runErr = fmt.Errorf("unsupported backend %q for %s", spec.Backend, spec.RunID)
+			}
+
+			var exitErr *exec.ExitError
+			if runErr != nil && errors.As(runErr, &exitErr) && exitErr.ExitCode() == DeadlineExitCode {
+				fmt.Printf("[bench] %s exited cleanly at 11.5h deadline (exit %d); evaluating completed subset.\n", spec.RunID, DeadlineExitCode)
+				deadlineHit = true
+				runErr = nil
 			}
 
 			if runErr != nil {
@@ -317,6 +364,9 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 				fmt.Printf("[eval] %s: CER=%.2f%% | NE-CER=%.2f%% | NE-WER=%.2f%% | U-CER=%.2f%% | U-WER=%.2f%% | NE-Recall=%.2f%% (NE S/D/I/N=%d/%d/%d/%d, U S/D/I/N=%d/%d/%d/%d)\n",
 					spec.RunID, m.CER, m.NECER, neWER, m.UCER, uWER, m.NERecall,
 					m.NES, m.NED, m.NEI, m.NEN, m.US, m.UD, m.UI, m.UN)
+			}
+			if deadlineHit {
+				break
 			}
 		}
 	}
@@ -366,6 +416,9 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 			fmt.Fprintf(os.Stderr, "  - %s: %v\n", f.runID, f.err)
 		}
 		return fmt.Errorf("%d model run(s) failed", len(failures))
+	}
+	if deadlineHit {
+		return ErrDeadlineReached
 	}
 	return nil
 }
