@@ -122,6 +122,7 @@ func main() {
 		copynePrec := fs.String("copyne-precision", "auto", "CopyNE compute precision: auto (fp16 on CUDA) | fp16 | fp32")
 		copyneThreads := fs.Int("copyne-cpu-threads", 2, "CopyNE PyTorch intra-op CPU threads (2 per GPU on Kaggle 4 vCPUs)")
 		copyneFbankCache := fs.String("copyne-fbank-cache", "", "Optional /tmp dir to cache CopyNE 80-mel fbank features across strides")
+		copyneDelayPolicy := fs.String("copyne-delay-policy", "default", "CopyNE streaming policy override: default (suite default) | immediate (disjoint chunks, no delay) | stability_holdback | none")
 		sherpaThreads := fs.Int("sherpa-threads", 2, "sherpa-onnx CPU threads (2 avoids HT thrash on 4-vCPU Kaggle)")
 		sherpaProvider := fs.String("sherpa-provider", "auto", "sherpa-onnx execution provider: auto (cuda when GPU available) | cuda | cpu")
 		chunkMs := fs.Float64("chunk-ms", 0.0, "Streaming/commit chunk size in ms (default: 160 for baseline, 2000 for delayed; fixed per config in ablation)")
@@ -151,36 +152,42 @@ func main() {
 			fmt.Fprintf(os.Stderr, "[bench] invalid selection: %v\n", err)
 			os.Exit(1)
 		}
+		normCopyNEPolicy, err := orchestrator.NormalizeCopyNEDelayPolicy(*copyneDelayPolicy)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[bench] %v\n", err)
+			os.Exit(1)
+		}
 
 		cfg := orchestrator.Config{
-			RepoRoot:         repoRoot,
-			Suite:            *suite,
-			DatasetPath:      *dataset,
-			NEVocabPath:      *neVocab,
-			TimestampsPath:   *timestampsPath,
-			WavRoot:          *wavRoot,
-			ResultsRoot:      *resultsRoot,
-			ModelIDs:         resolvedModels,
-			SkipInference:    *skipInf,
-			ContinueOnError:  *contErr,
-			MaxSamples:       *maxSamples,
-			NoResume:         *noResume,
-			NormalizeNumbers: !*noNormNum,
-			CaseSensitive:    *caseSens,
-			MinNELen:         *minNELen,
-			CopyNECheckpoint: *copyneCkpt,
-			CopyNEBatchSize:  *copyneBS,
-			CopyNEPrecision:  *copynePrec,
-			CopyNECPUThreads: *copyneThreads,
-			CopyNEFbankCache: *copyneFbankCache,
-			SherpaThreads:    *sherpaThreads,
-			SherpaProvider:   *sherpaProvider,
-			ChunkMs:          resolvedChunkMs,
-			HoldTokens:       *holdTokens,
-			StableUpdates:    *stableUpdates,
-			ZipformerQuant:   *zipQuant,
-			ParaformerQuant:  *paraQuant,
-			DeadlineEpoch:    *deadlineEpoch,
+			RepoRoot:          repoRoot,
+			Suite:             *suite,
+			DatasetPath:       *dataset,
+			NEVocabPath:       *neVocab,
+			TimestampsPath:    *timestampsPath,
+			WavRoot:           *wavRoot,
+			ResultsRoot:       *resultsRoot,
+			ModelIDs:          resolvedModels,
+			SkipInference:     *skipInf,
+			ContinueOnError:   *contErr,
+			MaxSamples:        *maxSamples,
+			NoResume:          *noResume,
+			NormalizeNumbers:  !*noNormNum,
+			CaseSensitive:     *caseSens,
+			MinNELen:          *minNELen,
+			CopyNECheckpoint:  *copyneCkpt,
+			CopyNEBatchSize:   *copyneBS,
+			CopyNEPrecision:   *copynePrec,
+			CopyNECPUThreads:  *copyneThreads,
+			CopyNEFbankCache:  *copyneFbankCache,
+			CopyNEDelayPolicy: normCopyNEPolicy,
+			SherpaThreads:     *sherpaThreads,
+			SherpaProvider:    *sherpaProvider,
+			ChunkMs:           resolvedChunkMs,
+			HoldTokens:        *holdTokens,
+			StableUpdates:     *stableUpdates,
+			ZipformerQuant:    *zipQuant,
+			ParaformerQuant:   *paraQuant,
+			DeadlineEpoch:     *deadlineEpoch,
 		}
 		if err := orchestrator.RunBenchmark(ctx, cfg); err != nil {
 			if errors.Is(err, orchestrator.ErrDeadlineReached) {

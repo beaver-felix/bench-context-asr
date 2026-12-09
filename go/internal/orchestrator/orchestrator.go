@@ -41,12 +41,13 @@ type Config struct {
 	MinNELen         int
 
 	// Per-model, T4 runtime & delayed-policy tuning flags
-	CopyNECheckpoint string
-	CopyNEBatchSize  int
-	CopyNEPrecision  string // auto | fp16 | fp32
-	CopyNECPUThreads int
-	CopyNEFbankCache string
-	SherpaThreads    int
+	CopyNECheckpoint  string
+	CopyNEBatchSize   int
+	CopyNEPrecision   string // auto | fp16 | fp32
+	CopyNECPUThreads  int
+	CopyNEFbankCache  string
+	CopyNEDelayPolicy string // "" | "default" | "stability_holdback" | "immediate" | "none"
+	SherpaThreads     int
 	SherpaProvider   string // auto | cuda | cpu
 	ChunkMs          float64
 	HoldTokens       int
@@ -233,6 +234,46 @@ func buildMultiStrideRunnerArgs(group []aggregate.ModelSpec, cfg Config, results
 	return args
 }
 
+// NormalizeCopyNEDelayPolicy validates and normalizes `--copyne-delay-policy`.
+// Returns "" for default (use suite/spec default), or one of "stability_holdback", "immediate", "none".
+func NormalizeCopyNEDelayPolicy(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "default":
+		return "", nil
+	case "stability_holdback":
+		return "stability_holdback", nil
+	case "immediate":
+		return "immediate", nil
+	case "none":
+		return "none", nil
+	default:
+		return "", fmt.Errorf("unknown --copyne-delay-policy %q (valid: default, immediate, stability_holdback, none)", raw)
+	}
+}
+
+func effectiveDelayPolicy(spec aggregate.ModelSpec, cfg Config) string {
+	if spec.EnvName != "copyne" {
+		return spec.DelayPolicy
+	}
+	pol := strings.ToLower(strings.TrimSpace(cfg.CopyNEDelayPolicy))
+	switch pol {
+	case "", "default":
+		return spec.DelayPolicy
+	case "none":
+		return ""
+	case "immediate", "stability_holdback":
+		// Preserve full-utterance reference rows in stride ablation (`full`),
+		// while overriding chunked CopyNE specs (`delayed`, `ablation` 160ms/500ms/2000ms)
+		// and enabling streaming CopyNE in `baseline`.
+		if spec.DelayPolicy != "" || !aggregate.IsDelaySuite(cfg.Suite) {
+			return pol
+		}
+		return ""
+	default:
+		return spec.DelayPolicy
+	}
+}
+
 func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) []string {
 	args := []string{filepath.Join(cfg.RepoRoot, spec.RunnerScript)}
 	args = append(args, spec.RunnerArgs...)
@@ -285,7 +326,8 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 			args = append(args, "--quant", cfg.ParaformerQuant)
 		}
 	}
-	if spec.DelayPolicy != "" {
+	delayPolicy := effectiveDelayPolicy(spec, cfg)
+	if delayPolicy != "" {
 		chunkMs := spec.FixedChunkMs
 		if chunkMs <= 0 {
 			chunkMs = cfg.ChunkMs
@@ -293,20 +335,24 @@ func buildPythonRunnerArgs(spec aggregate.ModelSpec, cfg Config, runDir string) 
 		if chunkMs <= 0 {
 			chunkMs = 2000.0
 		}
-		hold := cfg.HoldTokens
-		if hold < 0 {
-			hold = 3
-		}
-		stable := cfg.StableUpdates
-		if stable < 1 {
-			stable = 2
-		}
 		args = append(args,
-			"--delay-policy", spec.DelayPolicy,
+			"--delay-policy", delayPolicy,
 			"--chunk-ms", strconv.FormatFloat(chunkMs, 'f', -1, 64),
-			"--hold-tokens", strconv.Itoa(hold),
-			"--stable-updates", strconv.Itoa(stable),
 		)
+		if delayPolicy == "stability_holdback" {
+			hold := cfg.HoldTokens
+			if hold < 0 {
+				hold = 3
+			}
+			stable := cfg.StableUpdates
+			if stable < 1 {
+				stable = 2
+			}
+			args = append(args,
+				"--hold-tokens", strconv.Itoa(hold),
+				"--stable-updates", strconv.Itoa(stable),
+			)
+		}
 	}
 	return args
 }
@@ -387,7 +433,16 @@ func EvaluateSplitDirForSuite(suite, datasetPath, neVocabPath, resultsSplitDir s
 		return aggregate.SummaryArtifacts{}, err
 	}
 	fmt.Print("\n" + aggregate.RenderRequirementMarkdown(arts.Rows))
-	if aggregate.IsDelaySuite(suite) {
+	hasDelay := aggregate.IsDelaySuite(suite)
+	if !hasDelay {
+		for _, r := range arts.Rows {
+			if r.AlgoCommitLagMeanMs != nil || r.MeanRevisions != nil {
+				hasDelay = true
+				break
+			}
+		}
+	}
+	if hasDelay {
 		fmt.Print("\n" + aggregate.RenderDelayLagMarkdown(arts.Rows))
 	}
 	fmt.Printf("[eval] Saved summary: %s and %s\n", arts.Markdown, arts.CSV)
@@ -421,6 +476,11 @@ func RunBenchmark(ctx context.Context, cfg Config) error {
 	if suite == "" {
 		suite = "baseline"
 	}
+	normCopyNEPolicy, err := NormalizeCopyNEDelayPolicy(cfg.CopyNEDelayPolicy)
+	if err != nil {
+		return err
+	}
+	cfg.CopyNEDelayPolicy = normCopyNEPolicy
 	catalog, err := aggregate.ModelsForSuite(suite)
 	if err != nil {
 		return err

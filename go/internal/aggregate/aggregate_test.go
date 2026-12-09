@@ -1,10 +1,12 @@
 package aggregate_test
 
 import (
+	"path/filepath"
 	"reflect"
 	"testing"
 
 	"bench-context-asr/internal/aggregate"
+	"bench-context-asr/internal/iox"
 )
 
 func TestResolveModels(t *testing.T) {
@@ -194,5 +196,33 @@ func TestResolveModelsAblationSuite(t *testing.T) {
 
 	if _, err := aggregate.ResolveModelsFiltered("ablation", nil, nil, nil, []string{"300ms"}); err == nil {
 		t.Fatalf("expected error for unsupported stride 300ms")
+	}
+}
+
+func TestBuildSummaryRowsPrefersTimingModelLabel(t *testing.T) {
+	splitDir := t.TempDir()
+	runDir := filepath.Join(splitDir, "copyne_w_hotword_500ms")
+	wantLabel := "CopyNE (w/ hotword, immediate @ 500ms)"
+	if err := iox.WriteJSON(filepath.Join(runDir, "timing.json"), iox.TimingSummary{
+		Model:             wantLabel,
+		NumUtterances:     5,
+		TotalAudioSec:     20.0,
+		ProcessingTimeSec: 1.0,
+		RTF:               0.05,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows := aggregate.BuildSummaryRowsForSuite("ablation", splitDir)
+	found := false
+	for _, r := range rows {
+		if r.RunID == "copyne_w_hotword_500ms" {
+			found = true
+			if r.Model != wantLabel {
+				t.Fatalf("row.Model = %q, want %q", r.Model, wantLabel)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("copyne_w_hotword_500ms row not found")
 	}
 }

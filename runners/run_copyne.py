@@ -5,6 +5,10 @@ Runs in isolated `envs/copyne` uv environment.
 Supports:
   --mode wo_hotword : Empty NE dict (pure null context `e_0 = empty`, attention beam search)
   --mode w_hotword  : Full `test_ne.vocab` NE dict (`copy_recognize`, copy_threshold=0.9, beam_size=10)
+  --delay-policy:
+    - none               : Full-utterance offline decoding
+    - stability_holdback : Growing-chunk prefix-forced streaming with Stability (S) + Holdback (H)
+    - immediate          : Disjoint fixed-window chunk streaming with immediate commit (no delay/holdback)
 """
 
 from __future__ import annotations
@@ -48,11 +52,13 @@ from bench_asr.delay_policy import (
     append_trace_jsonl,
     build_full_utterance_trace,
     chunk_endpoints_fbank,
+    disjoint_chunk_slices_fbank,
 )
 
 COPYNE_REPO_URL = "https://github.com/zsLin177/CopyNE.git"
 COPYNE_GDRIVE_FOLDER = "https://drive.google.com/drive/folders/1KP6JD7vFNkeo9ZWKba0ToDpQzd4Z1lhT"
 SPECIAL_BRACKETS = ("(", ")", "<", ">", "[", "]", "$")
+MIN_SUBSAMPLE_FRAMES = 7  # Conv2dSubsampling4 minimum input length (2x Conv2d k=3 s=2)
 
 
 def ensure_copyne_repo(copyne_dir: Path) -> Path:
@@ -524,6 +530,127 @@ def infer_copyne_delayed(
     return final_text, duration_sec, stats, ctrl.trace_record("", final_text)
 
 
+@torch.inference_mode()
+def infer_copyne_immediate(
+    model: Any,
+    wav_path: Path,
+    num_mel_bins: int,
+    dither: float,
+    mode: str,
+    beam_size: int,
+    copy_threshold: float,
+    context_repr: torch.Tensor,
+    context_tensor: torch.Tensor,
+    id_to_char: dict[int, str],
+    eos_id: int,
+    device: torch.device,
+    chunk_ms: float,
+    use_fp16: bool = False,
+    fbank_cache_dir: Path | None = None,
+    cache_key: str | None = None,
+) -> tuple[str, float, dict[str, Any], dict[str, Any]]:
+    """Run disjoint fixed-window non-overlapping chunk streaming with immediate commit (no holdback/stability delay)."""
+    t_feat0 = time.perf_counter()
+    fbank, duration_sec = extract_fbank(
+        wav_path,
+        num_mel_bins=num_mel_bins,
+        dither=dither,
+        cache_dir=fbank_cache_dir,
+        cache_key=cache_key,
+    )
+    fbank_dev = fbank.to(device, non_blocking=(device.type == "cuda"))
+    feat_sec = time.perf_counter() - t_feat0
+
+    total_frames = int(fbank_dev.shape[0])
+    slices = disjoint_chunk_slices_fbank(
+        total_frames,
+        frame_shift_ms=10.0,
+        frame_length_ms=25.0,
+        chunk_ms=chunk_ms,
+        min_frames=MIN_SUBSAMPLE_FRAMES,
+    )
+    ctrl = StabilityHoldbackController(
+        audio_duration_sec=duration_sec,
+        hold_tokens=0,
+        stable_updates=1,
+        chunk_ms=chunk_ms,
+    )
+    use_copy = mode == "w_hotword"
+    amp_ctx = (
+        torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+        if (use_fp16 and device.type == "cuda")
+        else contextlib.nullcontext()
+    )
+
+    if not slices:
+        ctrl.update(
+            current_units=[],
+            received_s=duration_sec,
+            compute_s=feat_sec,
+            is_final=True,
+            unit_texts=[],
+        )
+    else:
+        all_committed_ids: list[int] = []
+        for idx, (start_frame, end_frame) in enumerate(slices):
+            is_final = end_frame == total_frames
+            received_s = (
+                duration_sec
+                if is_final
+                else min(duration_sec, ((end_frame - 1) * 10.0 + 25.0) / 1000.0)
+            )
+            n_frames = end_frame - start_frame
+            if n_frames < MIN_SUBSAMPLE_FRAMES:
+                # Trailing sub-frame fragment (<75ms) cannot pass Conv2dSubsampling4; emit 0 tokens without peeking.
+                chunk_ids: list[int] = []
+                dec_sec = 0.0
+            else:
+                speech = fbank_dev[start_frame:end_frame].unsqueeze(0)
+                lengths = torch.tensor([n_frames], dtype=torch.int32, device=device)
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                with amp_ctx:
+                    if use_copy:
+                        hyps, _ = model.copy_recognize(
+                            speech,
+                            lengths,
+                            beam_size=beam_size,
+                            context=context_repr,
+                            context_tensor=context_tensor,
+                            copy_threshold=copy_threshold,
+                        )
+                    else:
+                        hyps, _ = model.recognize(
+                            speech,
+                            lengths,
+                            beam_size=beam_size,
+                            context=context_repr,
+                            context_tensor=context_tensor,
+                        )
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                dec_sec = time.perf_counter() - t0
+                chunk_ids = _trim_ids(hyps[0].tolist(), eos_id)
+
+            compute_s = dec_sec + (feat_sec if idx == 0 else 0.0)
+            all_committed_ids.extend(chunk_ids)
+            unit_texts = [render_token(wid, id_to_char, eos_id) for wid in all_committed_ids]
+            ctrl.update(
+                current_units=all_committed_ids,
+                received_s=received_s,
+                compute_s=compute_s,
+                is_final=is_final,
+                unit_texts=unit_texts,
+            )
+
+    final_ids = [int(x) for x in ctrl.committed]
+    final_text = decode_ids_to_text(final_ids, id_to_char, eos_id)
+    stats = ctrl.timing_stats()
+    stats["data_load_sec"] = round(feat_sec, 6)
+    return final_text, duration_sec, stats, ctrl.trace_record("", final_text)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run CopyNE pre-trained conformer inference.")
     parser.add_argument("--mode", choices=["wo_hotword", "w_hotword"], required=True)
@@ -540,7 +667,12 @@ def main() -> None:
     parser.add_argument("--beam-size", type=int, default=10)
     parser.add_argument("--copy-threshold", type=float, default=0.9)
     parser.add_argument("--batch-size", type=int, default=1, help="Batch size (1 = exact per-utt latency; >1 faster)")
-    parser.add_argument("--delay-policy", choices=["none", "stability_holdback"], default="none")
+    parser.add_argument(
+        "--delay-policy",
+        choices=["none", "stability_holdback", "immediate"],
+        default="none",
+        help="none=full-utterance | stability_holdback=growing-chunk S+H | immediate=disjoint fixed-window no-delay",
+    )
     parser.add_argument("--chunk-ms", type=float, default=2000.0, help="Chunk cadence in ms when --delay-policy != none")
     parser.add_argument("--hold-tokens", type=int, default=3, help="Trailing holdback H for stability_holdback")
     parser.add_argument("--stable-updates", type=int, default=2, help="Consecutive stable updates S for stability_holdback")
@@ -642,7 +774,9 @@ def main() -> None:
             n_hotwords = 0
 
     print(
-        f"[copyne] Ready: mode={args.mode}, precision={active_precision}, sdpa_layers={patch_info['sdpa_layers']}, "
+        f"[copyne] Ready: mode={args.mode}, delay_policy={args.delay_policy}, "
+        f"chunk_ms={args.chunk_ms if args.delay_policy != 'none' else None}, "
+        f"precision={active_precision}, sdpa_layers={patch_info['sdpa_layers']}, "
         f"conatt_cached={patch_info['conatt_patched']}, cpu_threads={args.cpu_threads}, hotwords={n_hotwords}, "
         f"beam_size={args.beam_size}, copy_threshold={args.copy_threshold}, batch_size={args.batch_size}, "
         f"fbank_cache={fbank_cache_dir}"
@@ -697,9 +831,10 @@ def main() -> None:
         print(f"[copyne] Warmup verified: active_linear_dtype={verified_proj_dtype}, enc_out_dtype={verified_enc_dtype}")
 
     bs = max(1, args.batch_size)
+    chunk_ms_lbl = f"{int(args.chunk_ms)}" if float(args.chunk_ms).is_integer() else f"{args.chunk_ms:g}"
     stopped_early = False
     if args.delay_policy != "none":
-        pbar = iter_progress(pending, desc=f"CopyNE ({args.mode}, {args.delay_policy}, {int(args.chunk_ms)}ms)", unit="utt")
+        pbar = iter_progress(pending, desc=f"CopyNE ({args.mode}, {args.delay_policy}, {chunk_ms_lbl}ms)", unit="utt")
         for it in pbar:
             if deadline_reached(deadline_epoch):
                 stopped_early = True
@@ -712,26 +847,46 @@ def main() -> None:
             wav_path = resolve_wav_path(it["wav"], args.wav_root)
             if not wav_path.is_file():
                 raise FileNotFoundError(f"Audio file not found: {wav_path}")
-            text, dur, stats, trace = infer_copyne_delayed(
-                model=model,
-                wav_path=wav_path,
-                num_mel_bins=num_mel_bins,
-                dither=args.dither,
-                mode=args.mode,
-                beam_size=args.beam_size,
-                copy_threshold=args.copy_threshold,
-                context_repr=context_repr,
-                context_tensor=context_tensor,
-                id_to_char=id_to_char,
-                eos_id=eos_id,
-                device=device,
-                chunk_ms=args.chunk_ms,
-                hold_tokens=args.hold_tokens,
-                stable_updates=args.stable_updates,
-                use_fp16=use_fp16,
-                fbank_cache_dir=fbank_cache_dir,
-                cache_key=key,
-            )
+            if args.delay_policy == "immediate":
+                text, dur, stats, trace = infer_copyne_immediate(
+                    model=model,
+                    wav_path=wav_path,
+                    num_mel_bins=num_mel_bins,
+                    dither=args.dither,
+                    mode=args.mode,
+                    beam_size=args.beam_size,
+                    copy_threshold=args.copy_threshold,
+                    context_repr=context_repr,
+                    context_tensor=context_tensor,
+                    id_to_char=id_to_char,
+                    eos_id=eos_id,
+                    device=device,
+                    chunk_ms=args.chunk_ms,
+                    use_fp16=use_fp16,
+                    fbank_cache_dir=fbank_cache_dir,
+                    cache_key=key,
+                )
+            else:
+                text, dur, stats, trace = infer_copyne_delayed(
+                    model=model,
+                    wav_path=wav_path,
+                    num_mel_bins=num_mel_bins,
+                    dither=args.dither,
+                    mode=args.mode,
+                    beam_size=args.beam_size,
+                    copy_threshold=args.copy_threshold,
+                    context_repr=context_repr,
+                    context_tensor=context_tensor,
+                    id_to_char=id_to_char,
+                    eos_id=eos_id,
+                    device=device,
+                    chunk_ms=args.chunk_ms,
+                    hold_tokens=args.hold_tokens,
+                    stable_updates=args.stable_updates,
+                    use_fp16=use_fp16,
+                    fbank_cache_dir=fbank_cache_dir,
+                    cache_key=key,
+                )
             trace["key"] = key
             rec = {
                 "key": key,
@@ -835,10 +990,15 @@ def main() -> None:
                 done_records[key] = rec
 
     model_label = f"CopyNE (pre-trained {'w/' if args.mode == 'w_hotword' else 'w/o'} hotword)"
-    if args.delay_policy != "none":
+    if args.delay_policy == "immediate":
         model_label = (
             f"CopyNE ({'w/' if args.mode == 'w_hotword' else 'w/o'} hotword, "
-            f"S{args.stable_updates}+H{args.hold_tokens} @ {int(args.chunk_ms)}ms)"
+            f"immediate @ {chunk_ms_lbl}ms)"
+        )
+    elif args.delay_policy != "none":
+        model_label = (
+            f"CopyNE ({'w/' if args.mode == 'w_hotword' else 'w/o'} hotword, "
+            f"S{args.stable_updates}+H{args.hold_tokens} @ {chunk_ms_lbl}ms)"
         )
     elif args.emit_trace:
         model_label = f"CopyNE ({'w/' if args.mode == 'w_hotword' else 'w/o'} hotword, full)"
@@ -849,8 +1009,16 @@ def main() -> None:
         "sdpa_layers": patch_info["sdpa_layers"],
         "delay_policy": args.delay_policy,
         "chunk_ms": args.chunk_ms if args.delay_policy != "none" else None,
-        "hold_tokens": args.hold_tokens if args.delay_policy != "none" else None,
-        "stable_updates": args.stable_updates if args.delay_policy != "none" else None,
+        "hold_tokens": (
+            0
+            if args.delay_policy == "immediate"
+            else (args.hold_tokens if args.delay_policy != "none" else None)
+        ),
+        "stable_updates": (
+            1
+            if args.delay_policy == "immediate"
+            else (args.stable_updates if args.delay_policy != "none" else None)
+        ),
         "checkpoint": str(ckpt_path),
         "config": str(config_path),
         "char_dict": str(char_dict_path),

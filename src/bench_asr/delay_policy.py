@@ -79,6 +79,42 @@ def chunk_endpoints_fbank(
     return points
 
 
+def disjoint_chunk_slices_fbank(
+    total_frames: int,
+    frame_shift_ms: float = 10.0,
+    frame_length_ms: float = 25.0,
+    chunk_ms: float = 2000.0,
+    min_frames: int = 7,
+) -> list[tuple[int, int]]:
+    """Return non-overlapping `(start_frame, end_frame)` fbank slices covering `[0, total_frames)`.
+
+    Follows the same `chunk_ms` arrival cadence as `chunk_endpoints_fbank` while ensuring every
+    non-final slice contains at least `min_frames` frames (7 = CopyNE Conv2dSubsampling4 minimum).
+    The final slice always ends at `total_frames` and may be shorter than `min_frames`.
+    """
+    if total_frames <= 0:
+        return []
+    if chunk_ms <= 0:
+        raise ValueError(f"chunk_ms must be > 0, got {chunk_ms}")
+    eff_min = max(1, int(min_frames))
+    duration_ms = (total_frames - 1) * frame_shift_ms + frame_length_ms
+    slices: list[tuple[int, int]] = []
+    start = 0
+    t_ms = chunk_ms
+    while t_ms < duration_ms - 1e-6:
+        end = int(math.floor((t_ms - frame_length_ms) / frame_shift_ms)) + 1
+        end = min(end, total_frames)
+        if end - start >= eff_min:
+            slices.append((start, end))
+            start = end
+            if start >= total_frames:
+                break
+        t_ms += chunk_ms
+    if start < total_frames:
+        slices.append((start, total_frames))
+    return slices
+
+
 def reconcile_monotonic_prefix(committed: str, current_text: str) -> str:
     """Ensure a streaming hypothesis respects an already-committed immutable prefix.
 

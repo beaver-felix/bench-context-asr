@@ -32,10 +32,12 @@ Precision benchmark evaluating **CopyNE** (`conf/copyne-conformer.yaml` + `avg.m
 
 | Model Family | Run IDs | Strides | Notes |
 | --- | --- | --- | --- |
-| CopyNE (`w/o` hotword) | `copyne_wo_hotword_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Growing-chunk replay (`S2+H3`) + single-flush `full` trace |
-| CopyNE (`w/` hotword) | `copyne_w_hotword_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Growing-chunk replay (`S2+H3` + copy guard) + single-flush `full` trace |
+| CopyNE (`w/o` hotword) | `copyne_wo_hotword_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Growing-chunk replay (`S2+H3`) or disjoint no-delay chunks (`--copyne-delay-policy immediate`) + single-flush `full` trace |
+| CopyNE (`w/` hotword) | `copyne_w_hotword_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Growing-chunk replay (`S2+H3` + copy guard) or disjoint no-delay chunks (`--copyne-delay-policy immediate`) + single-flush `full` trace |
 | Zipformer-online-transducer | `zipformer_online_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Native incremental streaming (`S2+H3`) + single-flush `full` trace |
 | Paraformer-online-transducer | `paraformer_online_{160ms,500ms,2000ms,full}` | `160ms`, `500ms`, `2000ms`, `full` | Native incremental streaming (`S2+H3`) + single-flush `full` trace |
+
+> **Streaming CopyNE without delaying (`immediate`)**: pass `--copyne-delay-policy immediate` to `bench-asr run` (or `--delay-policy immediate` directly to `runners/run_copyne.py`, or set `COPYNE_DELAY_POLICY = 'immediate'` in `kaggle_benchmark.ipynb`) to decode non-overlapping `chunk_ms` windows independently and commit immediately with zero holdback/stability delay (`H=0, S=1`). Works across `baseline`, `delayed`, and `ablation` (`full` stride remains full-utterance).
 
 ## Metric Definitions
 
@@ -86,6 +88,9 @@ bash scripts/setup_envs.sh
 
 # Or compare all 3 model families at one specific stride (e.g. 160ms or 500ms)
 ./bin/bench-asr run --suite ablation --stride 160ms --results-root results_stride_ablation --max-samples 10
+
+# Run streaming CopyNE without delaying (disjoint fixed-window chunks, immediate commit)
+./bin/bench-asr run --suite ablation --model copyne --copyne-delay-policy immediate --results-root results_copyne_immediate --max-samples 10
 ```
 
 ### Rebuild & Test Go Core

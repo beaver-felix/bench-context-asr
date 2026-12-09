@@ -635,6 +635,9 @@ func BuildSummaryRowsForSuite(suite, resultsSplitDir string) []SummaryRow {
 			}
 		}
 		if hasT {
+			if mLabel := strings.TrimSpace(t.Model); mLabel != "" {
+				row.Model = mLabel
+			}
 			row.DelayMs = t.DelayMs
 			row.AlgoDelayMs = t.AlgoDelayMs
 			row.ComputeTailDelayMs = t.ComputeTailDelayMs
